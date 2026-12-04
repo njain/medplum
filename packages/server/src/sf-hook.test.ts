@@ -634,7 +634,7 @@ describe('StrideForward hook', () => {
       const elsewhere = await login(`ProjectMembership/${randomUUID()}`, `Project/${other.project.id}`);
       await expect(run(other, () => host.members.deactivate(m.id))).rejects.toThrow('Not found');
       const first = await run(practice, () => host.members.deactivate(m.id));
-      expect(first).toStrictEqual({ changed: true, revokedLogins: 2 });
+      expect(first).toStrictEqual({ changed: true, revokedLogins: 2, complete: true });
       expect((await sys.readResource<ProjectMembership>('ProjectMembership', m.id)).active).toBe(false);
       for (const l of mine) {
         expect((await sys.readResource<Login>('Login', l.id)).revoked).toBe(true);
@@ -645,8 +645,46 @@ describe('StrideForward hook', () => {
       expect(await run(practice, () => host.members.deactivate(m.id))).toStrictEqual({
         changed: false,
         revokedLogins: 1,
+        complete: true,
       });
     });
+
+    test('deactivate revokes every Login across pages, skipping revoked ones and other memberships', async () => {
+      const person = {
+        firstName: 'Synthetic',
+        lastName: 'Frequent',
+        email: `frequent-${randomUUID()}@example.invalid`,
+      };
+      const made = await run(practice, () => host.members.invite(person, [{ policy: { reference: policyRef } }]));
+      const m = await getGlobalSystemRepo().readResource<ProjectMembership>('ProjectMembership', made.membershipId);
+      const sys = getGlobalSystemRepo();
+      const make = (membership: string, revoked: boolean): Promise<WithId<Login>> =>
+        sys.createResource<Login>({
+          resourceType: 'Login',
+          user: m.user,
+          membership: { reference: membership },
+          project: { reference: `Project/${practice.project.id}` },
+          authMethod: 'password',
+          authTime: new Date().toISOString(),
+          ...(revoked ? { revoked } : {}),
+        });
+      const open: WithId<Login>[] = [];
+      for (let i = 0; i < 230; i++) {
+        // Every fifth already revoked (a sign-out), every seventh another membership's: more than two pages in all.
+        if (i % 7 === 0) {
+          await make(`ProjectMembership/${randomUUID()}`, false);
+        } else if (i % 5 === 0) {
+          await make(`ProjectMembership/${m.id}`, true);
+        } else {
+          open.push(await make(`ProjectMembership/${m.id}`, false));
+        }
+      }
+      const r = await run(practice, () => host.members.deactivate(m.id));
+      expect(r).toStrictEqual({ changed: true, revokedLogins: open.length, complete: true });
+      for (const l of open) {
+        expect((await sys.readResource<Login>('Login', l.id)).revoked).toBe(true);
+      }
+    }, 120_000);
 
     test('deactivate refuses a project admin unless the caller is one, a bad id and a super admin', async () => {
       const sys = getGlobalSystemRepo();
@@ -664,6 +702,7 @@ describe('StrideForward hook', () => {
       expect(await run(asAdmin, () => host.members.deactivate(adminMember.id))).toStrictEqual({
         changed: true,
         revokedLogins: 0,
+        complete: true,
       });
       await expect(run(practice, () => host.members.deactivate('not a valid id!'))).rejects.toThrow(
         'Invalid membership id'
@@ -701,6 +740,12 @@ describe('StrideForward hook', () => {
         { name: 'scope', valueString: 'ok', valueBoolean: true },
         { name: 'patient', valueReference: { reference: 'Patient/1' } },
         { name: 'profile', valueString: 'x' },
+        // Prefixes of Medplum's own names would rewrite its %profile and %patient placeholders.
+        { name: 'p', valueString: 'x' },
+        { name: 'pro', valueString: 'x' },
+        { name: 'profil', valueReference: { reference: 'Practitioner/123' } },
+        { name: 'pa', valueString: 'x' },
+        { name: 'patien', valueString: 'x' },
       ];
       for (const parameter of injected) {
         await expect(

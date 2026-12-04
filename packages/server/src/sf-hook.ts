@@ -179,10 +179,12 @@ export interface StrideForwardMembers {
    * refuses its access and refresh tokens at their next use and the user cannot sign in to the project. A membership
    * of another project is not found. A project admin's membership is refused (forbidden) unless the caller's own
    * membership is a project admin. Safe to repeat: an inactive membership is left as it is and any Login still open
-   * for it is revoked.
-   * @returns Whether the membership changed and how many Logins were revoked.
+   * for it is revoked. The membership's inactive flag is what stops access (Medplum checks it on every token use,
+   * refresh and sign-in); revoking the Logins also keeps a later reactivation from reviving an old session. At most
+   * 10,000 of the user's Logins in the project are read: `complete` is false when that bound stopped the scan.
+   * @returns Whether the membership changed, how many Logins were revoked, and whether every Login was checked.
    */
-  deactivate(membershipId: string): Promise<{ changed: boolean; revokedLogins: number }>;
+  deactivate(membershipId: string): Promise<{ changed: boolean; revokedLogins: number; complete: boolean }>;
 }
 
 /** A project setting as provisioning sets it: a name and one string or boolean value. */
@@ -672,8 +674,13 @@ const MAX_ACCESS_PARAMETERS = 50;
 /** Values Medplum splices into the policy's JSON text (buildAccessPolicyResources): no quote, backslash or `%`. */
 const PARAMETER_STRING = /^[A-Za-z0-9._:-]{1,128}$/;
 const PARAMETER_REFERENCE = /^[A-Z][A-Za-z]{0,63}\/[A-Za-z0-9.-]{1,64}$/;
-/** Medplum adds these itself (the member's profile); a caller's value would take their place. */
-const RESERVED_PARAMETERS = new Set(['profile', 'patient']);
+/**
+ * Medplum adds `profile` and `patient` itself (the member's profile). It replaces `%<name>` as text, the caller's
+ * parameters first, so a caller's name that is the reserved name or a prefix of it (`profil`) would rewrite Medplum's
+ * own placeholder (Codex review of d688063).
+ */
+const RESERVED_PARAMETERS = ['profile', 'patient'];
+const isReservedParameter = (name: string): boolean => RESERVED_PARAMETERS.some((r) => r.startsWith(name));
 
 /**
  * @param access - The caller's access entries.
@@ -700,7 +707,7 @@ function validAccess(access: readonly ProjectMembershipAccess[] | undefined): Pr
     const copied: NonNullable<ProjectMembershipAccess['parameter']> = [];
     for (const p of parameters as Record<string, unknown>[]) {
       const name = p?.name;
-      if (typeof name !== 'string' || !PARAMETER_NAME.test(name) || RESERVED_PARAMETERS.has(name)) {
+      if (typeof name !== 'string' || !PARAMETER_NAME.test(name) || isReservedParameter(name)) {
         return undefined;
       }
       const keys = Object.keys(p).filter((k) => k !== 'name');
@@ -762,9 +769,12 @@ const platform: StrideForwardPlatform = {
 };
 
 const LOGIN_PAGE = 100;
-const LOGIN_PAGES = 20;
+/** At most this many of the user's Logins in the project are read by one deactivation. */
+const LOGIN_SCAN_MAX = 10_000;
 
-async function deactivateMember(membershipId: string): Promise<{ changed: boolean; revokedLogins: number }> {
+async function deactivateMember(
+  membershipId: string
+): Promise<{ changed: boolean; revokedLogins: number; complete: boolean }> {
   const ctx = getAuthenticatedContext();
   if (ctx.project.superAdmin) {
     throw new medplumCore.OperationOutcomeError(medplumCore.forbidden);
@@ -808,34 +818,57 @@ async function deactivateMember(membershipId: string): Promise<{ changed: boolea
       }
     }
   }
-  // Logins carry their membership but have no search parameter for it: the user's Logins in this project, the most
-  // recent first, bounded; those made with this membership and not yet revoked are revoked.
+  // Logins carry their membership but have no search parameter for it, nor for `revoked`: the user's Logins in this
+  // project are read oldest first by `_lastUpdated` (keyset, so the scan always moves on; a Login revoked here gets a
+  // new `_lastUpdated` and is met again, already seen) and those made with this membership are revoked. The scan is
+  // bounded; `complete` says whether it reached the end (Codex review of d688063).
   let revokedLogins = 0;
+  let complete = true;
   const user = membership.user?.reference;
   if (user) {
-    for (let page = 0; page < LOGIN_PAGES; page++) {
-      const logins = await systemRepo.searchResources<Login>({
+    complete = false;
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    while (seen.size < LOGIN_SCAN_MAX) {
+      const page = await systemRepo.searchResources<Login>({
         resourceType: 'Login',
         filters: [
           { code: 'user', operator: medplumCore.Operator.EQUALS, value: user },
           { code: 'project', operator: medplumCore.Operator.EQUALS, value: `Project/${ctx.project.id}` },
+          ...(cursor
+            ? [{ code: '_lastUpdated', operator: medplumCore.Operator.GREATER_THAN_OR_EQUALS, value: cursor }]
+            : []),
         ],
-        sortRules: [{ code: '_lastUpdated', descending: true }],
+        sortRules: [{ code: '_lastUpdated' }],
         count: LOGIN_PAGE,
-        offset: page * LOGIN_PAGE,
       });
-      for (const login of logins) {
+      let fresh = 0;
+      for (const login of page) {
+        if (seen.has(login.id)) {
+          continue;
+        }
+        seen.add(login.id);
+        fresh++;
         if (login.membership?.reference === `ProjectMembership/${membershipId}` && login.revoked !== true) {
           await systemRepo.updateResource<Login>({ ...login, revoked: true });
           revokedLogins++;
         }
       }
-      if (logins.length < LOGIN_PAGE) {
+      if (page.length < LOGIN_PAGE) {
+        complete = true;
         break;
       }
+      const last = page[page.length - 1].meta?.lastUpdated;
+      if (!last || (fresh === 0 && last === cursor)) {
+        break; // a full page of one instant already seen: cannot move on
+      }
+      cursor = last;
     }
   }
-  return { changed, revokedLogins };
+  if (!complete) {
+    getLogger().warn('StrideForward members: Login revocation incomplete', { revokedLogins });
+  }
+  return { changed, revokedLogins, complete };
 }
 
 const members: StrideForwardMembers = { invite: inviteMember, deactivate: deactivateMember };
