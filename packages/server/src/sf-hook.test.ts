@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { WithId } from '@medplum/core';
-import { isNotFound, OperationOutcomeError, Operator } from '@medplum/core';
-import type { Observation, Patient, Project } from '@medplum/fhirtypes';
+import { createReference, isNotFound, OperationOutcomeError, Operator } from '@medplum/core';
+import type { Observation, Patient, Project, ProjectMembership } from '@medplum/fhirtypes';
 import type * as BullMQ from 'bullmq';
 import { Worker } from 'bullmq';
 import { Router } from 'express';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,10 +15,11 @@ import { initAppServices, shutdownApp } from './app';
 import { loadTestConfig } from './config/loader';
 import { runInAuthenticatedContext } from './context';
 import type { Repository } from './fhir/repo';
+import { getGlobalSystemRepo } from './fhir/repo';
 import { repoAccess } from './fhir/repository/access-tracker';
-import type { StrideForwardHost } from './sf-hook';
+import type { StrideForwardHost, StrideForwardUserEnterprise } from './sf-hook';
 import { installScheduler, registerStrideForwardModules } from './sf-hook';
-import { createTestProject, withTestContext } from './test.setup';
+import { addTestUser, createTestProject, withTestContext } from './test.setup';
 import { queueRegistry } from './workers/utils';
 
 describe('StrideForward hook', () => {
@@ -149,6 +151,74 @@ describe('StrideForward hook', () => {
       expect(types).toContain('Observation');
       expect(types).toContain('Encounter');
       expect(types).not.toContain('Binary');
+    });
+  });
+
+  describe('userEnterprises (the signed-in user`s own practices)', () => {
+    test('lists the user`s active memberships, not inactive ones, super-admin projects or other users`', async () => {
+      const home = await createTestProject({ withClient: true, withAccessToken: true });
+      const user = await addTestUser(home.project);
+      const other = await addTestUser(home.project);
+      const systemRepo = getGlobalSystemRepo();
+      const second = (await createTestProject()).project;
+      const inactive = (await createTestProject()).project;
+      const platform = await systemRepo.createResource<Project>({
+        resourceType: 'Project',
+        name: 'Platform',
+        superAdmin: true,
+      });
+      const member = (project: WithId<Project>, active?: boolean): Promise<WithId<ProjectMembership>> =>
+        systemRepo.createResource<ProjectMembership>({
+          resourceType: 'ProjectMembership',
+          meta: { project: project.id },
+          project: createReference(project),
+          user: createReference(user.user),
+          profile: { reference: 'Practitioner/' + randomUUID() },
+          ...(active === undefined ? {} : { active }),
+        });
+      const inSecond = await member(second);
+      await member(inactive, false);
+      await member(platform);
+      // A membership in another project for someone else must never appear.
+      await systemRepo.createResource<ProjectMembership>({
+        resourceType: 'ProjectMembership',
+        meta: { project: second.id },
+        project: createReference(second),
+        user: createReference(other.user),
+        profile: { reference: 'Practitioner/' + randomUUID() },
+      });
+      // async: the helper's declared type nests the callback's promise; returning it from an async function flattens it.
+      const listFor = async (
+        membership: WithId<ProjectMembership>,
+        onBehalfOfMembership?: WithId<ProjectMembership>
+      ): Promise<StrideForwardUserEnterprise[]> =>
+        runInAuthenticatedContext(
+          {
+            project: home.project,
+            login: home.login,
+            membership,
+            onBehalfOfMembership,
+            userConfig: { resourceType: 'UserConfiguration' },
+          },
+          undefined,
+          undefined,
+          undefined,
+          () => host.userEnterprises()
+        );
+      const list = await listFor(user.membership);
+      expect(list.map((e) => e.projectId).sort()).toStrictEqual([home.project.id, second.id].sort());
+      const entry = list.find((e) => e.projectId === second.id);
+      expect(entry).toStrictEqual({
+        projectId: second.id,
+        projectName: second.name ?? '',
+        membershipId: inSecond.id,
+        profileType: 'Practitioner',
+      });
+      // On an on-behalf-of request it is the member acted for, not the client.
+      const onBehalf = await listFor(home.membership, user.membership);
+      expect(onBehalf.map((e) => e.projectId).sort()).toStrictEqual([home.project.id, second.id].sort());
+      // A client application's own membership has no User: nothing.
+      expect(await listFor(home.membership)).toStrictEqual([]);
     });
   });
 

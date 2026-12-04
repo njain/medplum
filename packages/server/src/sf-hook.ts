@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import * as medplumCore from '@medplum/core';
-import type { Project, ResourceType } from '@medplum/fhirtypes';
+import type { Project, ProjectMembership, ResourceType } from '@medplum/fhirtypes';
 import { Queue, UnrecoverableError, Worker } from 'bullmq';
 import type { NextFunction, Request, Response, Router } from 'express';
 import { Router as createRouter } from 'express';
@@ -127,6 +127,22 @@ export interface StrideForwardHost {
   ) => Promise<number>;
   /** The resource types in Medplum's Patient compartment definition, Binary excluded (it has no search). */
   readonly patientCompartmentTypes: () => string[];
+  /**
+   * The signed-in user's own active memberships across projects (the practice switcher, F-01.1 task 6). Takes no
+   * argument: it reads the user from the authenticated request (the member acted for, on on-behalf-of requests), so a
+   * module can never list someone else's. Super-admin projects (the platform, not a practice) and inactive memberships
+   * are left out; a login without a User (a client application, a bot) gets an empty list. Call from a route.
+   */
+  readonly userEnterprises: () => Promise<StrideForwardUserEnterprise[]>;
+}
+
+/** One of the signed-in user's memberships: only what the switcher needs from another project. */
+export interface StrideForwardUserEnterprise {
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly membershipId: string;
+  /** The membership profile's resource type (Practitioner, Patient, RelatedPerson, ...). */
+  readonly profileType: string;
 }
 
 const QUEUE_NAME = /^sf-[a-z0-9]+(-[a-z0-9]+)*$/;
@@ -288,6 +304,49 @@ function patientCompartmentTypes(): string[] {
   return (getPatientCompartments().resource ?? []).map((r) => r.code as string).filter((code) => code !== 'Binary');
 }
 
+/** Upper bound on one user's memberships; more than this is refused rather than silently cut short. */
+const MAX_USER_MEMBERSHIPS = 100;
+
+async function userEnterprises(): Promise<StrideForwardUserEnterprise[]> {
+  const user = getAuthenticatedContext().membership.user?.reference;
+  if (!user?.startsWith('User/')) {
+    return [];
+  }
+  const systemRepo = getGlobalSystemRepo();
+  const memberships = await systemRepo.searchResources<ProjectMembership>({
+    resourceType: 'ProjectMembership',
+    filters: [{ code: 'user', operator: medplumCore.Operator.EQUALS, value: user }],
+    count: MAX_USER_MEMBERSHIPS + 1,
+  });
+  if (memberships.length > MAX_USER_MEMBERSHIPS) {
+    throw new medplumCore.OperationOutcomeError(medplumCore.badRequest('Too many memberships'));
+  }
+  const result: StrideForwardUserEnterprise[] = [];
+  for (const m of memberships) {
+    const projectRef = m.project?.reference;
+    if (m.active === false || !projectRef?.startsWith('Project/')) {
+      continue;
+    }
+    // A membership left behind by a deleted project names nothing the user can switch to.
+    const project = await systemRepo.readReference<Project>({ reference: projectRef }).catch((err: unknown) => {
+      if (err instanceof medplumCore.OperationOutcomeError && medplumCore.isNotFound(err.outcome)) {
+        return undefined;
+      }
+      throw err;
+    });
+    if (!project || project.superAdmin) {
+      continue;
+    }
+    result.push({
+      projectId: project.id,
+      projectName: project.name ?? '',
+      membershipId: m.id,
+      profileType: m.profile?.reference?.split('/')[0] ?? '',
+    });
+  }
+  return result;
+}
+
 async function projectSystemRepo(projectId: string): Promise<Repository> {
   const project = await getGlobalSystemRepo().readResource<Project>('Project', projectId);
   return new Repository({
@@ -326,6 +385,7 @@ export async function registerStrideForwardModules(apiRouter: Router): Promise<v
       systemRepo: projectSystemRepo,
       setAccounts,
       patientCompartmentTypes,
+      userEnterprises,
     });
     router.use(moduleErrorBoundary(name));
     apiRouter.use(`/sf/${name}/`, router);
