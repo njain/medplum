@@ -14,6 +14,7 @@ import type { Mock } from 'vitest';
 import { initAppServices, shutdownApp } from './app';
 import { loadTestConfig } from './config/loader';
 import { runInAuthenticatedContext } from './context';
+import { DatabaseMode, getDatabasePool } from './database';
 import { getGlobalSystemRepo, Repository } from './fhir/repo';
 import { repoAccess } from './fhir/repository/access-tracker';
 import type { StrideForwardHost, StrideForwardUserEnterprise } from './sf-hook';
@@ -273,12 +274,40 @@ describe('StrideForward hook', () => {
       expect((await asUser(home, user.membership)).map((e) => e.projectId)).toStrictEqual([home.project.id]);
     });
 
-    test('any other failure reading a project fails the call', async () => {
+    test('distinct projects are read in one search, never one read each (cold cache)', async () => {
       const home = await createTestProject({ withClient: true, withAccessToken: true });
       const user = await addTestUser(home.project);
-      const spy = vi
-        .spyOn(Repository.prototype, 'readReferences')
-        .mockResolvedValueOnce([new OperationOutcomeError(serverError(new Error('disk')))]);
+      for (let i = 0; i < 5; i++) {
+        await addMemberships(user, (await createTestProject()).project, 1);
+      }
+      const search = vi.spyOn(Repository.prototype, 'searchResources');
+      const readOne = vi.spyOn(Repository.prototype, 'readResource');
+      const readMany = vi.spyOn(Repository.prototype, 'readReferences');
+      try {
+        expect(await asUser(home, user.membership)).toHaveLength(6);
+        expect(search.mock.calls.filter((c) => c[0].resourceType === 'Project')).toHaveLength(1);
+        expect(readOne.mock.calls.filter((c) => c[0] === 'Project')).toHaveLength(0);
+        expect(readMany).not.toHaveBeenCalled();
+      } finally {
+        search.mockRestore();
+        readOne.mockRestore();
+        readMany.mockRestore();
+      }
+    });
+
+    test('a failed project search fails the call', async () => {
+      const home = await createTestProject({ withClient: true, withAccessToken: true });
+      const user = await addTestUser(home.project);
+      const original = Repository.prototype.searchResources;
+      const spy = vi.spyOn(Repository.prototype, 'searchResources').mockImplementation(function (
+        this: Repository,
+        ...args: Parameters<Repository['searchResources']>
+      ) {
+        if (args[0].resourceType === 'Project') {
+          return Promise.reject(new OperationOutcomeError(serverError(new Error('disk'))));
+        }
+        return original.apply(this, args);
+      });
       try {
         await expect(asUser(home, user.membership)).rejects.toThrow(OperationOutcomeError);
       } finally {
@@ -353,6 +382,28 @@ describe('StrideForward hook', () => {
       ).rejects.toThrow('Invalid project identifier');
     });
 
+    test('a caller waiting for another`s project create holds no database connection while it waits', async () => {
+      const id = { ...sysId, value: randomUUID() };
+      const key = `sf-platform-project:${id.system}|${id.value}`;
+      const pool = getDatabasePool(DatabaseMode.WRITER);
+      const holder = await pool.connect();
+      await holder.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [key]);
+      const pending = run(superAdmin, () => host.platform.findOrCreateProject('Waiting practice', id));
+      try {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 300);
+        });
+        const waiting = await holder.query(
+          "SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+        );
+        expect(waiting.rows[0].n).toBe(0);
+      } finally {
+        await holder.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [key]);
+        holder.release();
+      }
+      expect((await pending).created).toBe(true);
+    });
+
     test('setProjectSettings keeps an existing value when asked, replaces it otherwise, and refuses bad settings', async () => {
       const { projectId } = await run(superAdmin, () =>
         host.platform.findOrCreateProject('Settings practice', { ...sysId, value: randomUUID() })
@@ -410,6 +461,14 @@ describe('StrideForward hook', () => {
       expect(membership.admin).toBe(true);
       expect(membership.project?.reference).toBe(`Project/${projectId}`);
       expect(membership.profile?.reference).toMatch(/^Practitioner\//);
+      // Two concurrent invites of one person: one membership, both calls return it.
+      const twin = { firstName: 'Synthetic', lastName: 'Twin', email: `twin-${randomUUID()}@example.invalid` };
+      const [x, y] = await Promise.all([
+        run(superAdmin, () => host.platform.inviteAdmin(projectId, twin)),
+        run(superAdmin, () => host.platform.inviteAdmin(projectId, twin)),
+      ]);
+      expect(x.membershipId).toBe(y.membershipId);
+      expect([x.created, y.created].sort()).toStrictEqual([false, true]);
       await expect(
         run(superAdmin, () => host.platform.inviteAdmin(projectId, { ...person, email: 'not-an-email' }))
       ).rejects.toThrow('Invalid admin');

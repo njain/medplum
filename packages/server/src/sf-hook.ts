@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
+import type { WithId } from '@medplum/core';
 import * as medplumCore from '@medplum/core';
 import type { Identifier, Project, ProjectMembership, ProjectSetting, ResourceType } from '@medplum/fhirtypes';
 import { Queue, UnrecoverableError, Worker } from 'bullmq';
@@ -371,25 +372,23 @@ async function userEnterprises(): Promise<StrideForwardUserEnterprise[]> {
     throw new medplumCore.OperationOutcomeError(medplumCore.badRequest('Too many memberships'));
   }
   const eligible = memberships.filter((m) => m.active !== false && m.project?.reference?.startsWith('Project/'));
-  // One round trip for all projects (Codex review of 0f0d277).
-  const projects = await systemRepo.readReferences<Project>(
-    eligible.map((m) => ({ reference: m.project?.reference as string }))
-  );
+  // One search for all distinct projects (Codex reviews of 0f0d277 and 1b52a40): a deleted project is simply not
+  // found, so its membership is left out; a failed search fails the call.
+  const ids = [...new Set(eligible.map((m) => (m.project?.reference as string).slice('Project/'.length)))];
+  const projects =
+    ids.length === 0
+      ? []
+      : await systemRepo.searchResources<Project>({
+          resourceType: 'Project',
+          filters: [{ code: '_id', operator: medplumCore.Operator.EQUALS, value: ids.join(',') }],
+          count: ids.length,
+        });
+  const byId = new Map(projects.map((p) => [p.id, p]));
   const result: StrideForwardUserEnterprise[] = [];
-  eligible.forEach((m, i) => {
-    const project = projects[i];
-    if (project instanceof Error) {
-      // A membership left behind by a deleted project names nothing the user can switch to; any other failure is real.
-      if (
-        project instanceof medplumCore.OperationOutcomeError &&
-        (medplumCore.isNotFound(project.outcome) || medplumCore.isGone(project.outcome))
-      ) {
-        return;
-      }
-      throw project;
-    }
+  for (const m of eligible) {
+    const project = byId.get((m.project?.reference as string).slice('Project/'.length));
     if (!project || project.superAdmin) {
-      return;
+      continue;
     }
     result.push({
       projectId: project.id,
@@ -397,7 +396,7 @@ async function userEnterprises(): Promise<StrideForwardUserEnterprise[]> {
       membershipId: m.id,
       profileType: m.profile?.reference?.split('/')[0] ?? '',
     });
-  });
+  }
   return result;
 }
 
@@ -440,28 +439,50 @@ async function findOrCreateProject(
       resourceType: 'Project',
       filters: [{ code: 'identifier', operator: medplumCore.Operator.EQUALS, value: token }],
     });
-  // The lock lives on its own connection for the whole find-create-tag sequence; Medplum's create uses another.
-  const lock = await getDatabasePool(DatabaseMode.WRITER).connect();
-  try {
-    await lock.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [`sf-platform-project:${token}`]);
+  // The lock lives on its own connection for the whole find-create-tag sequence; Medplum's create uses others. A
+  // waiter never holds a connection while it waits (Codex review of 1b52a40): it tries the lock, and on failure gives
+  // its connection back and backs off, a bounded number of times, then reports a conflict.
+  const key = `sf-platform-project:${token}`;
+  const pool = getDatabasePool(DatabaseMode.WRITER);
+  for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt++) {
+    const lock = await pool.connect();
+    let held = false;
     try {
-      const existing = await find();
-      if (existing) {
-        return { projectId: existing.id, created: false };
+      held =
+        (await lock.query('SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS ok', [key])).rows[0]?.ok === true;
+      if (held) {
+        const existing = await find();
+        if (existing) {
+          return { projectId: existing.id, created: false };
+        }
+        const { project } = await createProject(name);
+        const tagged: Identifier[] = [
+          ...(project.identifier ?? []),
+          { system: identifier.system, value: identifier.value },
+        ];
+        await systemRepo.updateResource<Project>({ ...project, identifier: tagged });
+        return { projectId: project.id, created: true };
       }
-      const { project } = await createProject(name);
-      const tagged: Identifier[] = [
-        ...(project.identifier ?? []),
-        { system: identifier.system, value: identifier.value },
-      ];
-      await systemRepo.updateResource<Project>({ ...project, identifier: tagged });
-      return { projectId: project.id, created: true };
     } finally {
-      await lock.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [`sf-platform-project:${token}`]);
+      if (held) {
+        await lock.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [key]);
+      }
+      lock.release();
     }
-  } finally {
-    lock.release();
+    await sleep(Math.min(LOCK_BACKOFF_MS * 2 ** attempt, LOCK_BACKOFF_MAX_MS));
   }
+  throw new medplumCore.OperationOutcomeError(medplumCore.conflict('Project creation in progress; retry'));
+}
+
+/** About 15 s of waiting in all for another node's create of the same project. */
+const LOCK_ATTEMPTS = 12;
+const LOCK_BACKOFF_MS = 25;
+const LOCK_BACKOFF_MAX_MS = 2000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
 }
 
 type WithIdProject = Project & { id: string };
@@ -531,26 +552,40 @@ async function inviteAdmin(
   if (project.superAdmin) {
     throw new medplumCore.OperationOutcomeError(medplumCore.forbidden);
   }
-  const existing = await systemRepo.searchOne<ProjectMembership>({
-    resourceType: 'ProjectMembership',
-    filters: [
-      { code: 'user:User.email', operator: medplumCore.Operator.EXACT, value: email },
-      { code: 'project', operator: medplumCore.Operator.EQUALS, value: `Project/${projectId}` },
-    ],
-  });
+  const findMembership = (): Promise<WithId<ProjectMembership> | undefined> =>
+    systemRepo.searchOne<ProjectMembership>({
+      resourceType: 'ProjectMembership',
+      filters: [
+        { code: 'user:User.email', operator: medplumCore.Operator.EXACT, value: email },
+        { code: 'project', operator: medplumCore.Operator.EQUALS, value: `Project/${projectId}` },
+      ],
+    });
+  const existing = await findMembership();
   if (existing) {
     return { membershipId: existing.id, created: false };
   }
-  const { membership } = await inviteUser({
-    project: project,
-    resourceType: 'Practitioner',
-    firstName: person.firstName,
-    lastName: person.lastName,
-    email,
-    sendEmail: false,
-    admin: true,
-  });
-  return { membershipId: membership.id, created: true };
+  try {
+    const { membership } = await inviteUser({
+      project,
+      resourceType: 'Practitioner',
+      firstName: person.firstName,
+      lastName: person.lastName,
+      email,
+      sendEmail: false,
+      admin: true,
+    });
+    return { membershipId: membership.id, created: true };
+  } catch (err) {
+    // A concurrent invite of the same person won (Medplum refuses a second membership with a conflict): return the
+    // membership it made, as a repeat would (Codex review of 1b52a40).
+    if (err instanceof medplumCore.OperationOutcomeError && medplumCore.isConflict(err.outcome)) {
+      const winner = await findMembership();
+      if (winner) {
+        return { membershipId: winner.id, created: false };
+      }
+    }
+    throw err;
+  }
 }
 
 const platform: StrideForwardPlatform = {
