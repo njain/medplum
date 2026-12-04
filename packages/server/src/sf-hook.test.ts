@@ -686,6 +686,34 @@ describe('StrideForward hook', () => {
       }
     }, 120_000);
 
+    test('deactivate from a job names the project; inside a request it must be the request`s own', async () => {
+      const person = { firstName: 'Synthetic', lastName: 'Retried', email: `retried-${randomUUID()}@example.invalid` };
+      const made = await run(practice, () => host.members.invite(person, [{ policy: { reference: policyRef } }]));
+      const sys = getGlobalSystemRepo();
+      const m = await sys.readResource<ProjectMembership>('ProjectMembership', made.membershipId);
+      const open = await sys.createResource<Login>({
+        resourceType: 'Login',
+        user: m.user,
+        membership: { reference: `ProjectMembership/${m.id}` },
+        project: { reference: `Project/${practice.project.id}` },
+        authMethod: 'password',
+        authTime: new Date().toISOString(),
+      });
+      // Inside a request, another project is refused.
+      await expect(run(practice, () => host.members.deactivate(m.id, { projectId: other.project.id }))).rejects.toThrow(
+        'Forbidden'
+      );
+      // A job (no request): the project is required, and must hold the membership.
+      await expect(host.members.deactivate(m.id)).rejects.toThrow('Invalid project id');
+      await expect(host.members.deactivate(m.id, { projectId: other.project.id })).rejects.toThrow('Not found');
+      expect(await host.members.deactivate(m.id, { projectId: practice.project.id })).toStrictEqual({
+        changed: true,
+        revokedLogins: 1,
+        complete: true,
+      });
+      expect((await sys.readResource<Login>('Login', open.id)).revoked).toBe(true);
+    });
+
     test('deactivate refuses a project admin unless the caller is one, a bad id and a super admin', async () => {
       const sys = getGlobalSystemRepo();
       const adminMember = await sys.createResource<ProjectMembership>({

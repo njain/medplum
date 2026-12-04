@@ -17,7 +17,7 @@ import { Router as createRouter } from 'express';
 import { inviteUser } from './admin/invite';
 import { getConfig } from './config/loader';
 import type { MedplumBullmqConfig } from './config/types';
-import { getAuthenticatedContext } from './context';
+import { AuthenticatedRequestContext, getAuthenticatedContext, tryGetRequestContext } from './context';
 import { DatabaseMode, getDatabasePool } from './database';
 import { createProject } from './fhir/operations/projectinit';
 import { setResourceAccounts } from './fhir/operations/set-accounts';
@@ -182,9 +182,16 @@ export interface StrideForwardMembers {
    * for it is revoked. The membership's inactive flag is what stops access (Medplum checks it on every token use,
    * refresh and sign-in); revoking the Logins also keeps a later reactivation from reviving an old session. At most
    * 10,000 of the user's Logins in the project are read: `complete` is false when that bound stopped the scan.
+   *
+   * From a job (no request), `options.projectId` names the practice, as the job's own enterprise does: the module's
+   * retry of a deactivation it recorded and authorised in a request. Inside a request the option must be absent or the
+   * request's own project.
    * @returns Whether the membership changed, how many Logins were revoked, and whether every Login was checked.
    */
-  deactivate(membershipId: string): Promise<{ changed: boolean; revokedLogins: number; complete: boolean }>;
+  deactivate(
+    membershipId: string,
+    options?: { projectId?: string }
+  ): Promise<{ changed: boolean; revokedLogins: number; complete: boolean }>;
 }
 
 /** A project setting as provisioning sets it: a name and one string or boolean value. */
@@ -773,11 +780,27 @@ const LOGIN_PAGE = 100;
 const LOGIN_SCAN_MAX = 10_000;
 
 async function deactivateMember(
-  membershipId: string
+  membershipId: string,
+  options: { projectId?: string } = {}
 ): Promise<{ changed: boolean; revokedLogins: number; complete: boolean }> {
-  const ctx = getAuthenticatedContext();
-  if (ctx.project.superAdmin) {
-    throw new medplumCore.OperationOutcomeError(medplumCore.forbidden);
+  const request = tryGetRequestContext();
+  let projectId: string;
+  let callerIsAdmin: boolean;
+  if (request instanceof AuthenticatedRequestContext) {
+    if (request.project.superAdmin || (options.projectId !== undefined && options.projectId !== request.project.id)) {
+      throw new medplumCore.OperationOutcomeError(medplumCore.forbidden);
+    }
+    projectId = request.project.id;
+    callerIsAdmin = request.membership.admin === true;
+  } else {
+    // A job: the module retries a deactivation it recorded in an authorised request (admin target checked then).
+    requireProjectId(options.projectId ?? '');
+    projectId = options.projectId as string;
+    const project = await getGlobalSystemRepo().readResource<Project>('Project', projectId);
+    if (project.superAdmin) {
+      throw new medplumCore.OperationOutcomeError(medplumCore.forbidden);
+    }
+    callerIsAdmin = true;
   }
   if (typeof membershipId !== 'string' || !ENTERPRISE_ID.test(membershipId)) {
     throw new medplumCore.OperationOutcomeError(medplumCore.badRequest('Invalid membership id'));
@@ -794,10 +817,10 @@ async function deactivateMember(
       }
       throw err;
     }
-    if (membership.project?.reference !== `Project/${ctx.project.id}`) {
+    if (membership.project?.reference !== `Project/${projectId}`) {
       throw new medplumCore.OperationOutcomeError(medplumCore.notFound); // no hint that it exists elsewhere
     }
-    if (membership.admin === true && ctx.membership.admin !== true) {
+    if (membership.admin === true && !callerIsAdmin) {
       throw new medplumCore.OperationOutcomeError(medplumCore.forbidden);
     }
     if (membership.active === false) {
@@ -834,7 +857,7 @@ async function deactivateMember(
         resourceType: 'Login',
         filters: [
           { code: 'user', operator: medplumCore.Operator.EQUALS, value: user },
-          { code: 'project', operator: medplumCore.Operator.EQUALS, value: `Project/${ctx.project.id}` },
+          { code: 'project', operator: medplumCore.Operator.EQUALS, value: `Project/${projectId}` },
           ...(cursor
             ? [{ code: '_lastUpdated', operator: medplumCore.Operator.GREATER_THAN_OR_EQUALS, value: cursor }]
             : []),
