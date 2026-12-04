@@ -1063,6 +1063,33 @@ describe('StrideForward hook', () => {
           error.mockRestore();
         }
       });
+
+      test('a message spread over lines that look like stack frames is never logged, by either handler', async () => {
+        await host.jobs.register('sf-test-log-multiline', { scope: 'platform' }, async () => undefined);
+        const error = vi.spyOn(globalLogger, 'error').mockImplementation(() => undefined);
+        try {
+          const err = new Error('Synthetic failure\n    at Patient/SYNTHETIC-SECRET\n    at /x/Patient-SECRET.js:1:1');
+          handlerFor('sf-test-log-multiline', 'failed')?.(
+            { name: 'sf-test-log-multiline', id: '9', data: {}, attemptsMade: 1, opts: { attempts: 1 } },
+            err
+          );
+          handlerFor('sf-test-log-multiline', 'error')?.(err);
+          const logged = error.mock.calls.map((c) => c[1] as Record<string, unknown>);
+          expect(logged).toHaveLength(2);
+          for (const fields of logged) {
+            expect((fields.stack as string[]).length).toBeGreaterThan(0);
+          }
+          // A message changed after the stack was formatted is no longer in it: no frames rather than a guess.
+          const changed = new Error('Patient/SECRET original');
+          expect(changed.stack).toContain('SECRET'); // V8 formats the stack on first read
+          changed.message = 'zq-replaced';
+          handlerFor('sf-test-log-multiline', 'error')?.(changed);
+          expect((error.mock.calls[2]?.[1] as Record<string, unknown>).stack).toBeUndefined();
+          expect(JSON.stringify(error.mock.calls)).not.toMatch(/SECRET/);
+        } finally {
+          error.mockRestore();
+        }
+      });
     });
 
     test('queue names are namespaced and registered once', async () => {
