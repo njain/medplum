@@ -792,8 +792,12 @@ async function deactivateMember(
     }
     projectId = request.project.id;
     callerIsAdmin = request.membership.admin === true;
+  } else if (request !== undefined) {
+    // An unauthenticated request (Medplum makes a plain RequestContext for one) never gets a job's rights.
+    throw new medplumCore.OperationOutcomeError(medplumCore.forbidden);
   } else {
-    // A job: the module retries a deactivation it recorded in an authorised request (admin target checked then).
+    // A job (no request context at all): the module retries a deactivation it recorded in an authorised request
+    // (admin target checked then).
     requireProjectId(options.projectId ?? '');
     projectId = options.projectId as string;
     const project = await getGlobalSystemRepo().readResource<Project>('Project', projectId);

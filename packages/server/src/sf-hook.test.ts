@@ -23,10 +23,11 @@ import type { PoolClient } from 'pg';
 import type { Mock } from 'vitest';
 import { initAppServices, shutdownApp } from './app';
 import { loadTestConfig } from './config/loader';
-import { runInAuthenticatedContext } from './context';
+import { RequestContext, runInAuthenticatedContext } from './context';
 import { DatabaseMode, getDatabasePool } from './database';
 import { getGlobalSystemRepo, Repository } from './fhir/repo';
 import { repoAccess } from './fhir/repository/access-tracker';
+import { requestContextStore } from './request-context-store';
 import type { StrideForwardHost, StrideForwardUserEnterprise } from './sf-hook';
 import { installScheduler, registerStrideForwardModules } from './sf-hook';
 import { addTestUser, createTestProject, withTestContext } from './test.setup';
@@ -703,6 +704,14 @@ describe('StrideForward hook', () => {
       await expect(run(practice, () => host.members.deactivate(m.id, { projectId: other.project.id }))).rejects.toThrow(
         'Forbidden'
       );
+      // An unauthenticated request (a plain RequestContext) is not a job: refused, and nothing changes.
+      await expect(
+        requestContextStore.run(new RequestContext('r1', 't1'), () =>
+          host.members.deactivate(m.id, { projectId: practice.project.id })
+        )
+      ).rejects.toThrow('Forbidden');
+      expect((await sys.readResource<ProjectMembership>('ProjectMembership', m.id)).active).not.toBe(false);
+      expect((await sys.readResource<Login>('Login', open.id)).revoked).not.toBe(true);
       // A job (no request): the project is required, and must hold the membership.
       await expect(host.members.deactivate(m.id)).rejects.toThrow('Invalid project id');
       await expect(host.members.deactivate(m.id, { projectId: other.project.id })).rejects.toThrow('Not found');
