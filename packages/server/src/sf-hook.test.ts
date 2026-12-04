@@ -4,6 +4,7 @@ import type { WithId } from '@medplum/core';
 import { createReference, isNotFound, OperationOutcomeError, Operator, serverError } from '@medplum/core';
 import type {
   AccessPolicy,
+  Login,
   Observation,
   Patient,
   Project,
@@ -563,7 +564,9 @@ describe('StrideForward hook', () => {
       const mfa = { setting: [{ name: 'mfaRequired', valueBoolean: true }] };
       practice = await createTestProject({ withClient: true, withAccessToken: true, project: mfa });
       other = await createTestProject({ withClient: true, withAccessToken: true, project: mfa });
-      const policy = await (await host.systemRepo(practice.project.id)).createResource<AccessPolicy>({
+      const policy = await (
+        await host.systemRepo(practice.project.id)
+      ).createResource<AccessPolicy>({
         resourceType: 'AccessPolicy',
         name: 'no role yet',
         resource: [{ resourceType: 'Practitioner', readonly: true }],
@@ -607,6 +610,69 @@ describe('StrideForward hook', () => {
       expect(m.project?.reference).toBe(`Project/${practice.project.id}`);
     });
 
+    test('deactivate makes the membership inactive and revokes its Logins only; other practices cannot reach it', async () => {
+      const person = { firstName: 'Synthetic', lastName: 'Leaver', email: `leaver-${randomUUID()}@example.invalid` };
+      const access = [{ policy: { reference: policyRef } }];
+      const made = await run(practice, () => host.members.invite(person, access));
+      const m = await getGlobalSystemRepo().readResource<ProjectMembership>('ProjectMembership', made.membershipId);
+      const sys = getGlobalSystemRepo();
+      const login = (membership: string, project: string, revoked?: boolean): Promise<WithId<Login>> =>
+        sys.createResource<Login>({
+          resourceType: 'Login',
+          user: m.user,
+          membership: { reference: membership },
+          project: { reference: project },
+          authMethod: 'password',
+          authTime: new Date().toISOString(),
+          ...(revoked ? { revoked } : {}),
+        });
+      const mine = [
+        await login(`ProjectMembership/${m.id}`, `Project/${practice.project.id}`),
+        await login(`ProjectMembership/${m.id}`, `Project/${practice.project.id}`),
+      ];
+      // The same user's Login in another practice is not this membership's: it stays.
+      const elsewhere = await login(`ProjectMembership/${randomUUID()}`, `Project/${other.project.id}`);
+      await expect(run(other, () => host.members.deactivate(m.id))).rejects.toThrow('Not found');
+      const first = await run(practice, () => host.members.deactivate(m.id));
+      expect(first).toStrictEqual({ changed: true, revokedLogins: 2 });
+      expect((await sys.readResource<ProjectMembership>('ProjectMembership', m.id)).active).toBe(false);
+      for (const l of mine) {
+        expect((await sys.readResource<Login>('Login', l.id)).revoked).toBe(true);
+      }
+      expect((await sys.readResource<Login>('Login', elsewhere.id)).revoked).toBeUndefined();
+      // A repeat changes nothing; a Login opened since is revoked too.
+      await login(`ProjectMembership/${m.id}`, `Project/${practice.project.id}`);
+      expect(await run(practice, () => host.members.deactivate(m.id))).toStrictEqual({
+        changed: false,
+        revokedLogins: 1,
+      });
+    });
+
+    test('deactivate refuses a project admin unless the caller is one, a bad id and a super admin', async () => {
+      const sys = getGlobalSystemRepo();
+      const adminMember = await sys.createResource<ProjectMembership>({
+        resourceType: 'ProjectMembership',
+        project: { reference: `Project/${practice.project.id}` },
+        user: { reference: `User/${randomUUID()}` },
+        profile: { reference: `Practitioner/${randomUUID()}` },
+        admin: true,
+      });
+      expect(practice.membership.admin).not.toBe(true);
+      await expect(run(practice, () => host.members.deactivate(adminMember.id))).rejects.toThrow('Forbidden');
+      expect((await sys.readResource<ProjectMembership>('ProjectMembership', adminMember.id)).active).not.toBe(false);
+      const asAdmin = { ...practice, membership: { ...practice.membership, admin: true } };
+      expect(await run(asAdmin, () => host.members.deactivate(adminMember.id))).toStrictEqual({
+        changed: true,
+        revokedLogins: 0,
+      });
+      await expect(run(practice, () => host.members.deactivate('not a valid id!'))).rejects.toThrow(
+        'Invalid membership id'
+      );
+      await expect(run(practice, () => host.members.deactivate(randomUUID()))).rejects.toThrow('Not found');
+      const superAdmin = await createTestProject({ withClient: true, withAccessToken: true, superAdmin: true });
+      await expect(run(superAdmin, () => host.members.deactivate(adminMember.id))).rejects.toThrow('Forbidden');
+    });
+
     test('refuses malformed input, no access, a super admin and a project without mfaRequired', async () => {
       const person = { firstName: 'Synthetic', lastName: 'Bad', email: `bad-${randomUUID()}@example.invalid` };
       const ok = [{ policy: { reference: policyRef } }];
@@ -625,6 +691,24 @@ describe('StrideForward hook', () => {
       await expect(run(practice, () => host.members.invite({ ...person, email: 'nope' }, ok))).rejects.toThrow(
         'Invalid member'
       );
+      // Parameter values are spliced into the policy's JSON text by Medplum: only plain strings and references pass.
+      const injected = [
+        { name: 'scope', valueString: 'x","resourceType":"*","criteria":"' },
+        { name: 'scope', valueString: 'a\\b' },
+        { name: 'scope', valueString: '%profile' },
+        { name: 'org', valueReference: { reference: 'Organization/1","x":"y' } },
+        { name: 'org', valueReference: { reference: 'Organization/1', display: 'extra' } },
+        { name: 'scope', valueString: 'ok', valueBoolean: true },
+        { name: 'patient', valueReference: { reference: 'Patient/1' } },
+        { name: 'profile', valueString: 'x' },
+      ];
+      for (const parameter of injected) {
+        await expect(
+          run(practice, () =>
+            host.members.invite(person, [{ policy: { reference: policyRef }, parameter: [parameter as never] }])
+          )
+        ).rejects.toThrow('Invalid member');
+      }
       const superAdmin = await createTestProject({ withClient: true, withAccessToken: true, superAdmin: true });
       await expect(run(superAdmin, () => host.members.invite(person, ok))).rejects.toThrow('Forbidden');
       const noMfa = await createTestProject({ withClient: true, withAccessToken: true });

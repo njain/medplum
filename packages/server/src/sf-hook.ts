@@ -4,6 +4,7 @@ import type { WithId } from '@medplum/core';
 import * as medplumCore from '@medplum/core';
 import type {
   Identifier,
+  Login,
   Project,
   ProjectMembership,
   ProjectMembershipAccess,
@@ -173,6 +174,15 @@ export interface StrideForwardMembers {
     person: { firstName: string; lastName: string; email: string },
     access: readonly ProjectMembershipAccess[]
   ): Promise<{ membershipId: string; profile: string; created: boolean }>;
+  /**
+   * Deactivates a membership of the request's project and revokes every Login made with it (AC-22.1.6): Medplum then
+   * refuses its access and refresh tokens at their next use and the user cannot sign in to the project. A membership
+   * of another project is not found. A project admin's membership is refused (forbidden) unless the caller's own
+   * membership is a project admin. Safe to repeat: an inactive membership is left as it is and any Login still open
+   * for it is revoked.
+   * @returns Whether the membership changed and how many Logins were revoked.
+   */
+  deactivate(membershipId: string): Promise<{ changed: boolean; revokedLogins: number }>;
 }
 
 /** A project setting as provisioning sets it: a name and one string or boolean value. */
@@ -659,9 +669,17 @@ const PARAMETER_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const MAX_ACCESS_ENTRIES = 20;
 const MAX_ACCESS_PARAMETERS = 50;
 
+/** Values Medplum splices into the policy's JSON text (buildAccessPolicyResources): no quote, backslash or `%`. */
+const PARAMETER_STRING = /^[A-Za-z0-9._:-]{1,128}$/;
+const PARAMETER_REFERENCE = /^[A-Z][A-Za-z]{0,63}\/[A-Za-z0-9.-]{1,64}$/;
+/** Medplum adds these itself (the member's profile); a caller's value would take their place. */
+const RESERVED_PARAMETERS = new Set(['profile', 'patient']);
+
 /**
  * @param access - The caller's access entries.
- * @returns Copies holding only a policy reference and named parameters, or undefined when any entry is malformed.
+ * @returns Copies holding only a policy reference and named parameters, each a plain string or a plain reference, or
+ * undefined when any entry is malformed. Medplum substitutes parameter values into the policy's JSON as text, so a
+ * value that could close a JSON string would rewrite the policy (Codex review of 680a7c5).
  */
 function validAccess(access: readonly ProjectMembershipAccess[] | undefined): ProjectMembershipAccess[] | undefined {
   if (!Array.isArray(access) || access.length === 0 || access.length > MAX_ACCESS_ENTRIES) {
@@ -670,20 +688,40 @@ function validAccess(access: readonly ProjectMembershipAccess[] | undefined): Pr
   const out: ProjectMembershipAccess[] = [];
   for (const entry of access) {
     const reference = entry?.policy?.reference;
-    const parameters = entry?.parameter ?? [];
+    const parameters: unknown = entry?.parameter ?? [];
     if (
       typeof reference !== 'string' ||
       !POLICY_REFERENCE.test(reference) ||
       !Array.isArray(parameters) ||
-      parameters.length > MAX_ACCESS_PARAMETERS ||
-      !parameters.every((p) => typeof p?.name === 'string' && PARAMETER_NAME.test(p.name))
+      parameters.length > MAX_ACCESS_PARAMETERS
     ) {
       return undefined;
     }
-    out.push({
-      policy: { reference },
-      ...(parameters.length > 0 ? { parameter: parameters.map((p) => ({ ...p })) } : {}),
-    });
+    const copied: NonNullable<ProjectMembershipAccess['parameter']> = [];
+    for (const p of parameters as Record<string, unknown>[]) {
+      const name = p?.name;
+      if (typeof name !== 'string' || !PARAMETER_NAME.test(name) || RESERVED_PARAMETERS.has(name)) {
+        return undefined;
+      }
+      const keys = Object.keys(p).filter((k) => k !== 'name');
+      const valueString = p.valueString;
+      const valueReference = p.valueReference as Record<string, unknown> | undefined;
+      if (keys.length === 1 && typeof valueString === 'string' && PARAMETER_STRING.test(valueString)) {
+        copied.push({ name, valueString });
+      } else if (
+        keys.length === 1 &&
+        typeof valueReference === 'object' &&
+        valueReference !== null &&
+        Object.keys(valueReference).length === 1 &&
+        typeof valueReference.reference === 'string' &&
+        PARAMETER_REFERENCE.test(valueReference.reference)
+      ) {
+        copied.push({ name, valueReference: { reference: valueReference.reference } });
+      } else {
+        return undefined;
+      }
+    }
+    out.push({ policy: { reference }, ...(copied.length > 0 ? { parameter: copied } : {}) });
   }
   return out;
 }
@@ -723,7 +761,84 @@ const platform: StrideForwardPlatform = {
   inviteAdmin,
 };
 
-const members: StrideForwardMembers = { invite: inviteMember };
+const LOGIN_PAGE = 100;
+const LOGIN_PAGES = 20;
+
+async function deactivateMember(membershipId: string): Promise<{ changed: boolean; revokedLogins: number }> {
+  const ctx = getAuthenticatedContext();
+  if (ctx.project.superAdmin) {
+    throw new medplumCore.OperationOutcomeError(medplumCore.forbidden);
+  }
+  if (typeof membershipId !== 'string' || !ENTERPRISE_ID.test(membershipId)) {
+    throw new medplumCore.OperationOutcomeError(medplumCore.badRequest('Invalid membership id'));
+  }
+  const systemRepo = getGlobalSystemRepo();
+  let changed = false;
+  let membership: WithId<ProjectMembership> | undefined;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      membership = await systemRepo.readResource<ProjectMembership>('ProjectMembership', membershipId);
+    } catch (err) {
+      if (err instanceof medplumCore.OperationOutcomeError && medplumCore.isNotFound(err.outcome)) {
+        throw new medplumCore.OperationOutcomeError(medplumCore.notFound);
+      }
+      throw err;
+    }
+    if (membership.project?.reference !== `Project/${ctx.project.id}`) {
+      throw new medplumCore.OperationOutcomeError(medplumCore.notFound); // no hint that it exists elsewhere
+    }
+    if (membership.admin === true && ctx.membership.admin !== true) {
+      throw new medplumCore.OperationOutcomeError(medplumCore.forbidden);
+    }
+    if (membership.active === false) {
+      break;
+    }
+    try {
+      membership = await systemRepo.updateResource<ProjectMembership>(
+        { ...membership, active: false },
+        { ifMatch: membership.meta?.versionId }
+      );
+      changed = true;
+      break;
+    } catch (err) {
+      const lost =
+        err instanceof medplumCore.OperationOutcomeError && err.outcome.id === medplumCore.preconditionFailed.id;
+      if (!lost || attempt >= 5) {
+        throw err;
+      }
+    }
+  }
+  // Logins carry their membership but have no search parameter for it: the user's Logins in this project, the most
+  // recent first, bounded; those made with this membership and not yet revoked are revoked.
+  let revokedLogins = 0;
+  const user = membership.user?.reference;
+  if (user) {
+    for (let page = 0; page < LOGIN_PAGES; page++) {
+      const logins = await systemRepo.searchResources<Login>({
+        resourceType: 'Login',
+        filters: [
+          { code: 'user', operator: medplumCore.Operator.EQUALS, value: user },
+          { code: 'project', operator: medplumCore.Operator.EQUALS, value: `Project/${ctx.project.id}` },
+        ],
+        sortRules: [{ code: '_lastUpdated', descending: true }],
+        count: LOGIN_PAGE,
+        offset: page * LOGIN_PAGE,
+      });
+      for (const login of logins) {
+        if (login.membership?.reference === `ProjectMembership/${membershipId}` && login.revoked !== true) {
+          await systemRepo.updateResource<Login>({ ...login, revoked: true });
+          revokedLogins++;
+        }
+      }
+      if (logins.length < LOGIN_PAGE) {
+        break;
+      }
+    }
+  }
+  return { changed, revokedLogins };
+}
+
+const members: StrideForwardMembers = { invite: inviteMember, deactivate: deactivateMember };
 
 async function projectSystemRepo(projectId: string): Promise<Repository> {
   const project = await getGlobalSystemRepo().readResource<Project>('Project', projectId);
