@@ -984,7 +984,7 @@ describe('StrideForward hook', () => {
         return instance?.on.mock.calls.find((c) => c[0] === event)?.[1] as Handler | undefined;
       };
 
-      test('a failed run of an SF queue`s job is logged at error level: queue, job, enterprise, attempts, class and frames, never the data or message', async () => {
+      test('a failed run of an SF queue`s job is logged at error level: queue, job, enterprise, attempts and class, never the data, message or stack', async () => {
         await host.jobs.register('sf-test-log-fail', { scope: 'tenant' }, async () => {
           throw new Error('Patient/secret could not be routed');
         });
@@ -1021,8 +1021,9 @@ describe('StrideForward hook', () => {
             final: false,
             errorType: 'Error',
           });
-          expect((fields.stack as string[]).length).toBeGreaterThan(0);
-          expect((fields.stack as string[]).every((f) => f.startsWith('at '))).toBe(true);
+          expect(Object.keys(fields).sort()).toEqual(
+            ['attemptsMade', 'enterpriseId', 'errorType', 'final', 'jobId', 'jobName', 'maxAttempts', 'queue'].sort()
+          );
           expect((error.mock.calls[1] as [string, Record<string, unknown>])[1]).toMatchObject({
             attemptsMade: 3,
             final: true,
@@ -1064,28 +1065,28 @@ describe('StrideForward hook', () => {
         }
       });
 
-      test('a message spread over lines that look like stack frames is never logged, by either handler', async () => {
+      test('no message text reaches either log: multiline, frame-like, or changed after the stack was formatted', async () => {
         await host.jobs.register('sf-test-log-multiline', { scope: 'platform' }, async () => undefined);
         const error = vi.spyOn(globalLogger, 'error').mockImplementation(() => undefined);
         try {
-          const err = new Error('Synthetic failure\n    at Patient/SYNTHETIC-SECRET\n    at /x/Patient-SECRET.js:1:1');
-          handlerFor('sf-test-log-multiline', 'failed')?.(
-            { name: 'sf-test-log-multiline', id: '9', data: {}, attemptsMade: 1, opts: { attempts: 1 } },
-            err
-          );
-          handlerFor('sf-test-log-multiline', 'error')?.(err);
-          const logged = error.mock.calls.map((c) => c[1] as Record<string, unknown>);
-          expect(logged).toHaveLength(2);
-          for (const fields of logged) {
-            expect((fields.stack as string[]).length).toBeGreaterThan(0);
+          const errors = [
+            new Error('Synthetic failure\n    at Patient/SYNTHETIC-SECRET\n    at /x/Patient-SECRET.js:1:1'),
+          ];
+          for (const replacement of ['', 'Error', 'Synthetic failure']) {
+            const changed = new Error('Synthetic failure\n    at /x/Patient-SECRET.js:1:1');
+            expect(changed.stack).toContain('SECRET'); // V8 formats the stack on first read
+            changed.message = replacement;
+            errors.push(changed);
           }
-          // A message changed after the stack was formatted is no longer in it: no frames rather than a guess.
-          const changed = new Error('Patient/SECRET original');
-          expect(changed.stack).toContain('SECRET'); // V8 formats the stack on first read
-          changed.message = 'zq-replaced';
-          handlerFor('sf-test-log-multiline', 'error')?.(changed);
-          expect((error.mock.calls[2]?.[1] as Record<string, unknown>).stack).toBeUndefined();
-          expect(JSON.stringify(error.mock.calls)).not.toMatch(/SECRET/);
+          for (const err of errors) {
+            handlerFor('sf-test-log-multiline', 'failed')?.(
+              { name: 'sf-test-log-multiline', id: '9', data: {}, attemptsMade: 1, opts: { attempts: 1 } },
+              err
+            );
+            handlerFor('sf-test-log-multiline', 'error')?.(err);
+          }
+          expect(error).toHaveBeenCalledTimes(8);
+          expect(JSON.stringify(error.mock.calls)).not.toMatch(/SECRET|Synthetic/);
         } finally {
           error.mockRestore();
         }

@@ -264,44 +264,6 @@ export async function installScheduler(
   await queue.upsertJobScheduler(`${name}:every`, { every: everyMs }, { name, data: {} });
 }
 
-/** At most this many stack frames are logged for a failed job. */
-const MAX_LOGGED_FRAMES = 15;
-
-/** One V8 stack frame that is only a code location: an optional function name, then a path, line and column. */
-const STACK_FRAME =
-  /^at (?:async )?(?:(?:new )?[A-Za-z0-9_$.<>[\] ]{1,200} \()?(?:file:\/\/|node:)?[A-Za-z0-9_@./+-]{1,250}:\d+:\d+\)?$/;
-
-/**
- * The code locations of an error's stack, never its message (free text that can carry PHI; security §9 logs an
- * allow-list of fields). V8 writes the message first, so everything up to its end is cut by its exact text; a message
- * that is no longer in the stack (changed after the stack was formatted) yields no frames. Of the rest, only lines shaped as a code
- * location are kept.
- * @param err - The error.
- * @returns The frames, bounded, or undefined when there are none.
- */
-function stackFrames(err: unknown): string[] | undefined {
-  if (!(err instanceof Error) || typeof err.stack !== 'string') {
-    return undefined;
-  }
-  const message = typeof err.message === 'string' ? err.message : '';
-  let rest = err.stack;
-  if (message) {
-    const at = rest.indexOf(message);
-    if (at < 0) {
-      return undefined;
-    }
-    rest = rest.slice(at + message.length);
-  } else {
-    rest = rest.slice(rest.indexOf('\n') + 1);
-  }
-  const frames = rest
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => STACK_FRAME.test(line))
-    .slice(0, MAX_LOGGED_FRAMES);
-  return frames.length > 0 ? frames : undefined;
-}
-
 /**
  * An error's class name, or the type of a thrown non-error.
  * @param err - What was thrown.
@@ -314,9 +276,11 @@ function errorTypeOf(err: unknown): string {
 /**
  * Logs every failed run of a StrideForward queue's job, and the worker's own errors, at error level. BullMQ otherwise
  * only moves a failed job to `bull:<queue>:failed` in Redis. Logged: queue, job name and id, the enterprise of a tenant
- * job, attempts made and allowed, whether no retry is left, the error's class, its SQLSTATE or OperationOutcome issue
- * code when it has one, and its stack frames. Never the job data or the error message (both can carry PHI). Exported
- * for tests.
+ * job, attempts made and allowed, whether no retry is left, the error's class, and its SQLSTATE or OperationOutcome
+ * issue code when it has one. Never the job data, the error message or the stack: all can carry PHI (security §9), and
+ * a stack's frames cannot be told apart from message text once a message has changed. The message and stack stay in
+ * Redis on the failed job (`failedReason`, `stacktrace` of `bull:<queue>:<jobId>`), which the logged job id names.
+ * Exported for tests.
  * @param worker - The queue's worker.
  * @param name - The queue name.
  */
@@ -344,7 +308,6 @@ export function logJobFailures(worker: Pick<Worker, 'on'>, name: string): void {
       errorType: unrecoverable ? 'UnrecoverableError' : errorTypeOf(err),
       ...(sqlState ? { sqlState } : {}),
       ...(outcomeCode ? { outcomeCode } : {}),
-      stack: stackFrames(err),
     });
   });
   worker.on('error', (err) => {
@@ -353,7 +316,6 @@ export function logJobFailures(worker: Pick<Worker, 'on'>, name: string): void {
       queue: name,
       errorType: errorTypeOf(err),
       ...(sqlState ? { sqlState } : {}),
-      stack: stackFrames(err),
     });
   });
 }
