@@ -264,6 +264,81 @@ export async function installScheduler(
   await queue.upsertJobScheduler(`${name}:every`, { every: everyMs }, { name, data: {} });
 }
 
+/** At most this many stack frames are logged for a failed job. */
+const MAX_LOGGED_FRAMES = 15;
+
+/**
+ * The code locations of an error's stack: only its `at ...` frames, never the first line, which repeats the message
+ * (free text that can carry PHI; security §9 logs an allow-list of fields).
+ * @param err - The error.
+ * @returns The frames, trimmed and bounded, or undefined when there are none.
+ */
+function stackFrames(err: unknown): string[] | undefined {
+  const stack = err instanceof Error && typeof err.stack === 'string' ? err.stack : '';
+  const frames = stack
+    .split('\n')
+    .filter((line) => /^\s+at /.test(line))
+    .slice(0, MAX_LOGGED_FRAMES)
+    .map((line) => line.trim().slice(0, 300));
+  return frames.length > 0 ? frames : undefined;
+}
+
+/**
+ * An error's class name, or the type of a thrown non-error.
+ * @param err - What was thrown.
+ * @returns The name.
+ */
+function errorTypeOf(err: unknown): string {
+  return err instanceof Error ? err.name : typeof err;
+}
+
+/**
+ * Logs every failed run of a StrideForward queue's job, and the worker's own errors, at error level. BullMQ otherwise
+ * only moves a failed job to `bull:<queue>:failed` in Redis. Logged: queue, job name and id, the enterprise of a tenant
+ * job, attempts made and allowed, whether no retry is left, the error's class, its SQLSTATE or OperationOutcome issue
+ * code when it has one, and its stack frames. Never the job data or the error message (both can carry PHI). Exported
+ * for tests.
+ * @param worker - The queue's worker.
+ * @param name - The queue name.
+ */
+export function logJobFailures(worker: Pick<Worker, 'on'>, name: string): void {
+  worker.on('failed', (job, err) => {
+    const unrecoverable = err instanceof UnrecoverableError || err?.name === 'UnrecoverableError';
+    // BullMQ counts the failed attempt before it emits 'failed'.
+    const attemptsMade = job?.attemptsMade;
+    const maxAttempts = job?.opts?.attempts ?? 1;
+    const envelope = (job?.data ?? {}) as { enterpriseId?: unknown };
+    const enterpriseId =
+      typeof envelope.enterpriseId === 'string' && ENTERPRISE_ID.test(envelope.enterpriseId)
+        ? envelope.enterpriseId
+        : undefined;
+    const sqlState = postgresErrorCode(err);
+    const outcomeCode = err instanceof medplumCore.OperationOutcomeError ? err.outcome.issue?.[0]?.code : undefined;
+    getLogger().error('StrideForward job failed', {
+      queue: name,
+      jobName: job?.name,
+      jobId: job?.id,
+      ...(enterpriseId ? { enterpriseId } : {}),
+      attemptsMade,
+      maxAttempts,
+      final: unrecoverable || attemptsMade === undefined || attemptsMade >= maxAttempts,
+      errorType: unrecoverable ? 'UnrecoverableError' : errorTypeOf(err),
+      ...(sqlState ? { sqlState } : {}),
+      ...(outcomeCode ? { outcomeCode } : {}),
+      stack: stackFrames(err),
+    });
+  });
+  worker.on('error', (err) => {
+    const sqlState = postgresErrorCode(err);
+    getLogger().error('StrideForward job worker error', {
+      queue: name,
+      errorType: errorTypeOf(err),
+      ...(sqlState ? { sqlState } : {}),
+      stack: stackFrames(err),
+    });
+  });
+}
+
 const jobObservers: ((run: StrideForwardJobRun) => void | Promise<void>)[] = [];
 
 function notifyObservers(run: StrideForwardJobRun): void {
@@ -350,6 +425,9 @@ const jobs: StrideForwardJobs = {
           { ...queueOptions, ...bullmq }
         )
       : undefined;
+    if (worker) {
+      logJobFailures(worker, name);
+    }
     queueRegistry.add(name, queue, worker);
     await applyGlobalConcurrency(queue, bullmq);
     if (everyMs !== undefined) {

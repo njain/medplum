@@ -27,6 +27,7 @@ import { RequestContext, runInAuthenticatedContext } from './context';
 import { DatabaseMode, getDatabasePool } from './database';
 import { getGlobalSystemRepo, Repository } from './fhir/repo';
 import { repoAccess } from './fhir/repository/access-tracker';
+import { globalLogger } from './logger';
 import { requestContextStore } from './request-context-store';
 import type { StrideForwardHost, StrideForwardUserEnterprise } from './sf-hook';
 import { installScheduler, registerStrideForwardModules } from './sf-hook';
@@ -972,6 +973,95 @@ describe('StrideForward hook', () => {
         await expect(
           processorFor('sf-test-observe-safe')?.({ data: { data: {} }, attemptsMade: 0, opts: {} } as never)
         ).resolves.toBeUndefined();
+      });
+    });
+
+    describe('logging failed jobs', () => {
+      type Handler = (...args: unknown[]) => void;
+      const handlerFor = (name: string, event: string): Handler | undefined => {
+        const index = (Worker as unknown as Mock).mock.calls.findIndex((c) => c[0] === name);
+        const instance = (Worker as unknown as Mock).mock.results[index]?.value as { on: Mock } | undefined;
+        return instance?.on.mock.calls.find((c) => c[0] === event)?.[1] as Handler | undefined;
+      };
+
+      test('a failed run of an SF queue`s job is logged at error level: queue, job, enterprise, attempts, class and frames, never the data or message', async () => {
+        await host.jobs.register('sf-test-log-fail', { scope: 'tenant' }, async () => {
+          throw new Error('Patient/secret could not be routed');
+        });
+        const onFailed = handlerFor('sf-test-log-fail', 'failed');
+        expect(onFailed).toBeDefined();
+        const error = vi.spyOn(globalLogger, 'error').mockImplementation(() => undefined);
+        try {
+          const err = new Error('Patient/secret could not be routed');
+          onFailed?.(
+            {
+              name: 'sf-test-log-fail',
+              id: 'proj-a__op-1',
+              data: { enterpriseId: 'proj-a', data: { patient: 'Patient/secret' } },
+              attemptsMade: 1,
+              opts: { attempts: 3 },
+            },
+            err,
+            'active'
+          );
+          onFailed?.(
+            { name: 'sf-test-log-fail', id: 'proj-a__op-1', data: {}, attemptsMade: 3, opts: { attempts: 3 } },
+            err
+          );
+          expect(error).toHaveBeenCalledTimes(2);
+          const [msg, fields] = error.mock.calls[0] as [string, Record<string, unknown>];
+          expect(msg).toBe('StrideForward job failed');
+          expect(fields).toMatchObject({
+            queue: 'sf-test-log-fail',
+            jobName: 'sf-test-log-fail',
+            jobId: 'proj-a__op-1',
+            enterpriseId: 'proj-a',
+            attemptsMade: 1,
+            maxAttempts: 3,
+            final: false,
+            errorType: 'Error',
+          });
+          expect((fields.stack as string[]).length).toBeGreaterThan(0);
+          expect((fields.stack as string[]).every((f) => f.startsWith('at '))).toBe(true);
+          expect((error.mock.calls[1] as [string, Record<string, unknown>])[1]).toMatchObject({
+            attemptsMade: 3,
+            final: true,
+          });
+          expect(JSON.stringify(error.mock.calls)).not.toContain('secret');
+        } finally {
+          error.mockRestore();
+        }
+      });
+
+      test('an unrecoverable failure is final on its first attempt and an OperationOutcome keeps its issue code; worker errors are logged too', async () => {
+        await host.jobs.register('sf-test-log-final', { scope: 'platform' }, async () => undefined);
+        const error = vi.spyOn(globalLogger, 'error').mockImplementation(() => undefined);
+        try {
+          handlerFor('sf-test-log-final', 'failed')?.(
+            { name: 'sf-test-log-final', id: '7', data: {}, attemptsMade: 1, opts: { attempts: 5 } },
+            Object.assign(new Error('elsewhere Patient/secret'), { name: 'UnrecoverableError' })
+          );
+          handlerFor('sf-test-log-final', 'failed')?.(
+            { name: 'sf-test-log-final', id: '8', data: {}, attemptsMade: 1, opts: { attempts: 5 } },
+            new OperationOutcomeError(serverError(new Error('Patient/secret')))
+          );
+          handlerFor('sf-test-log-final', 'error')?.(Object.assign(new Error('Patient/secret'), { code: '57P01' }));
+          const logged = error.mock.calls.map((c) => [c[0], c[1]] as [string, Record<string, unknown>]);
+          expect(logged[0][1]).toMatchObject({ final: true, errorType: 'UnrecoverableError' });
+          expect(logged[0][1].enterpriseId).toBeUndefined();
+          expect(logged[1][1]).toMatchObject({
+            final: false,
+            errorType: 'OperationOutcomeError',
+            outcomeCode: 'exception',
+          });
+          expect(logged[2]).toEqual([
+            'StrideForward job worker error',
+            expect.objectContaining({ queue: 'sf-test-log-final', errorType: 'Error', sqlState: '57P01' }),
+          ]);
+          expect(JSON.stringify(error.mock.calls)).not.toContain('secret');
+        } finally {
+          error.mockRestore();
+        }
       });
     });
 
