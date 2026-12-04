@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { PoolClient } from 'pg';
 import type { Mock } from 'vitest';
 import { initAppServices, shutdownApp } from './app';
 import { loadTestConfig } from './config/loader';
@@ -382,12 +383,47 @@ describe('StrideForward hook', () => {
       ).rejects.toThrow('Invalid project identifier');
     });
 
+    // Counts the connections the hook takes from the pool and gives back; `failUnlock` makes the unlock query fail.
+    const instrumentPool = (
+      failUnlock = false
+    ): { stats: { out: number; released: unknown[] }; restore: () => void } => {
+      const pool = getDatabasePool(DatabaseMode.WRITER);
+      const original = pool.connect.bind(pool) as (cb?: unknown) => Promise<PoolClient> | undefined;
+      const stats = { out: 0, released: [] as unknown[] };
+      // Only the hook's promise-style connect is counted and wrapped; pool.query's callback-style connect passes through.
+      // Each wrapped client is restored to its own query and release when it is given back.
+      const spy = vi.spyOn(pool, 'connect').mockImplementation(((cb?: unknown) => {
+        if (cb !== undefined) {
+          return original(cb);
+        }
+        return (original() as Promise<PoolClient>).then((client) => {
+          stats.out++;
+          const query = client.query;
+          const release = client.release;
+          Object.assign(client, {
+            query: (...a: unknown[]) =>
+              failUnlock && typeof a[0] === 'string' && a[0].includes('pg_advisory_unlock')
+                ? Promise.reject(new Error('unlock failed'))
+                : (query as (...q: unknown[]) => Promise<unknown>).apply(client, a),
+            release: (arg?: unknown) => {
+              stats.out--;
+              stats.released.push(arg);
+              Object.assign(client, { query, release });
+              return release.call(client, arg as boolean);
+            },
+          });
+          return client;
+        });
+      }) as never);
+      return { stats, restore: () => spy.mockRestore() };
+    };
+
     test('a caller waiting for another`s project create holds no database connection while it waits', async () => {
       const id = { ...sysId, value: randomUUID() };
       const key = `sf-platform-project:${id.system}|${id.value}`;
-      const pool = getDatabasePool(DatabaseMode.WRITER);
-      const holder = await pool.connect();
+      const holder = await getDatabasePool(DatabaseMode.WRITER).connect();
       await holder.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [key]);
+      const { stats, restore } = instrumentPool();
       const pending = run(superAdmin, () => host.platform.findOrCreateProject('Waiting practice', id));
       try {
         await new Promise((resolve) => {
@@ -397,11 +433,32 @@ describe('StrideForward hook', () => {
           "SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
         );
         expect(waiting.rows[0].n).toBe(0);
+        // Several tries so far, each connection given back before its back-off.
+        expect(stats.released.length).toBeGreaterThan(1);
+        expect(stats.out).toBe(0);
       } finally {
         await holder.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [key]);
         holder.release();
       }
-      expect((await pending).created).toBe(true);
+      try {
+        expect((await pending).created).toBe(true);
+      } finally {
+        restore();
+      }
+    });
+
+    test('a connection whose unlock fails is destroyed, not pooled, and the call still succeeds', async () => {
+      const { stats, restore } = instrumentPool(true);
+      try {
+        const made = await run(superAdmin, () =>
+          host.platform.findOrCreateProject('Unlock failure practice', { ...sysId, value: randomUUID() })
+        );
+        expect(made.created).toBe(true);
+      } finally {
+        restore();
+      }
+      expect(stats.out).toBe(0);
+      expect(stats.released).toContain(true);
     });
 
     test('setProjectSettings keeps an existing value when asked, replaces it otherwise, and refuses bad settings', async () => {

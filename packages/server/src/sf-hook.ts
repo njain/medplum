@@ -464,10 +464,20 @@ async function findOrCreateProject(
         return { projectId: project.id, created: true };
       }
     } finally {
+      // Always given back. A connection whose unlock failed may still hold the lock: it is destroyed rather than
+      // pooled, which ends its session and so the lock (Codex review of 1888d73).
+      let destroy = false;
       if (held) {
-        await lock.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [key]);
+        try {
+          await lock.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [key]);
+        } catch (err) {
+          destroy = true;
+          getLogger().error('StrideForward platform: advisory unlock failed; connection destroyed', {
+            errorType: err instanceof Error ? err.name : typeof err,
+          });
+        }
       }
-      lock.release();
+      lock.release(destroy);
     }
     await sleep(Math.min(LOCK_BACKOFF_MS * 2 ** attempt, LOCK_BACKOFF_MAX_MS));
   }
