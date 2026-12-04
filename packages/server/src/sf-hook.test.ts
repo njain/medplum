@@ -2,7 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { WithId } from '@medplum/core';
 import { createReference, isNotFound, OperationOutcomeError, Operator, serverError } from '@medplum/core';
-import type { Observation, Patient, Project, ProjectMembership } from '@medplum/fhirtypes';
+import type {
+  AccessPolicy,
+  Observation,
+  Patient,
+  Project,
+  ProjectMembership,
+  Reference,
+  User,
+} from '@medplum/fhirtypes';
 import type * as BullMQ from 'bullmq';
 import { Worker } from 'bullmq';
 import { Router } from 'express';
@@ -529,6 +537,98 @@ describe('StrideForward hook', () => {
       await expect(
         run(superAdmin, () => host.platform.inviteAdmin(projectId, { ...person, email: 'not-an-email' }))
       ).rejects.toThrow('Invalid admin');
+    });
+  });
+
+  describe('members.invite (the request`s own practice)', () => {
+    type P = Awaited<ReturnType<typeof createTestProject<{ withClient: true; withAccessToken: true }>>>;
+    const run = async <T>(p: P, fn: () => Promise<T>): Promise<T> =>
+      runInAuthenticatedContext(
+        {
+          project: p.project,
+          login: p.login,
+          membership: p.membership,
+          userConfig: { resourceType: 'UserConfiguration' },
+        },
+        undefined,
+        undefined,
+        undefined,
+        fn
+      ) as Promise<T>;
+    let practice: P;
+    let other: P;
+    let policyRef: string;
+
+    beforeAll(async () => {
+      const mfa = { setting: [{ name: 'mfaRequired', valueBoolean: true }] };
+      practice = await createTestProject({ withClient: true, withAccessToken: true, project: mfa });
+      other = await createTestProject({ withClient: true, withAccessToken: true, project: mfa });
+      const policy = await (await host.systemRepo(practice.project.id)).createResource<AccessPolicy>({
+        resourceType: 'AccessPolicy',
+        name: 'no role yet',
+        resource: [{ resourceType: 'Practitioner', readonly: true }],
+      });
+      policyRef = `AccessPolicy/${policy.id}`;
+    });
+
+    test('invites a non-admin Practitioner with MFA and the given access, once', async () => {
+      const person = { firstName: 'Synthetic', lastName: 'Member', email: `member-${randomUUID()}@Example.invalid` };
+      const access = [{ policy: { reference: policyRef }, parameter: [{ name: 'capability', valueString: 'x' }] }];
+      const first = await run(practice, () => host.members.invite(person, access));
+      expect(first.created).toBe(true);
+      expect(first.profile).toMatch(/^Practitioner\//);
+      const m = await getGlobalSystemRepo().readResource<ProjectMembership>('ProjectMembership', first.membershipId);
+      expect(m.admin).toBe(false);
+      expect(m.project?.reference).toBe(`Project/${practice.project.id}`);
+      expect(m.access).toStrictEqual(access);
+      const user = await getGlobalSystemRepo().readReference<User>(m.user as Reference<User>);
+      expect(user.mfaRequired).toBe(true);
+      // A repeat returns the membership unchanged, even with other access.
+      const again = await run(practice, () => host.members.invite(person, [{ policy: { reference: policyRef } }]));
+      expect(again).toStrictEqual({ ...first, created: false });
+      // Two concurrent invites of one person make one membership.
+      const twin = { ...person, email: `twin-${randomUUID()}@example.invalid` };
+      const [x, y] = await Promise.all([
+        run(practice, () => host.members.invite(twin, access)),
+        run(practice, () => host.members.invite(twin, access)),
+      ]);
+      expect(x.membershipId).toBe(y.membershipId);
+      expect([x.created, y.created].sort()).toStrictEqual([false, true]);
+    });
+
+    test('never reaches another practice: its policies are refused and its members are not returned', async () => {
+      const person = { firstName: 'Synthetic', lastName: 'Cross', email: `cross-${randomUUID()}@example.invalid` };
+      // practice B naming practice A's policy is refused by Medplum's own policy check.
+      await expect(
+        run(other, () => host.members.invite(person, [{ policy: { reference: policyRef } }]))
+      ).rejects.toThrow();
+      const made = await run(practice, () => host.members.invite(person, [{ policy: { reference: policyRef } }]));
+      const m = await getGlobalSystemRepo().readResource<ProjectMembership>('ProjectMembership', made.membershipId);
+      expect(m.project?.reference).toBe(`Project/${practice.project.id}`);
+    });
+
+    test('refuses malformed input, no access, a super admin and a project without mfaRequired', async () => {
+      const person = { firstName: 'Synthetic', lastName: 'Bad', email: `bad-${randomUUID()}@example.invalid` };
+      const ok = [{ policy: { reference: policyRef } }];
+      await expect(run(practice, () => host.members.invite(person, []))).rejects.toThrow('Invalid member');
+      await expect(
+        run(practice, () =>
+          host.members.invite(
+            person,
+            Array.from({ length: 21 }, () => ok[0])
+          )
+        )
+      ).rejects.toThrow('Invalid member');
+      await expect(
+        run(practice, () => host.members.invite(person, [{ policy: { reference: 'Patient/1' } }]))
+      ).rejects.toThrow('Invalid member');
+      await expect(run(practice, () => host.members.invite({ ...person, email: 'nope' }, ok))).rejects.toThrow(
+        'Invalid member'
+      );
+      const superAdmin = await createTestProject({ withClient: true, withAccessToken: true, superAdmin: true });
+      await expect(run(superAdmin, () => host.members.invite(person, ok))).rejects.toThrow('Forbidden');
+      const noMfa = await createTestProject({ withClient: true, withAccessToken: true });
+      await expect(run(noMfa, () => host.members.invite(person, ok))).rejects.toThrow('Precondition Failed');
     });
   });
 

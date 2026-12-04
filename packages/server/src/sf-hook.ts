@@ -2,7 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { WithId } from '@medplum/core';
 import * as medplumCore from '@medplum/core';
-import type { Identifier, Project, ProjectMembership, ProjectSetting, ResourceType } from '@medplum/fhirtypes';
+import type {
+  Identifier,
+  Project,
+  ProjectMembership,
+  ProjectMembershipAccess,
+  ProjectSetting,
+  ResourceType,
+} from '@medplum/fhirtypes';
 import { Queue, UnrecoverableError, Worker } from 'bullmq';
 import type { NextFunction, Request, Response, Router } from 'express';
 import { Router as createRouter } from 'express';
@@ -144,6 +151,28 @@ export interface StrideForwardHost {
    * run made. Call from a route.
    */
   readonly platform: StrideForwardPlatform;
+  /**
+   * Staff of the request's own practice (track B brief §3.4; fork patch 3). The project is always the authenticated
+   * request's project, so a module can never reach another practice's members. The module checks the caller's
+   * capability (users.manage) before calling. Call from a route.
+   */
+  readonly members: StrideForwardMembers;
+}
+
+export interface StrideForwardMembers {
+  /**
+   * A Practitioner member of the request's project for `email`, invited by Medplum's own invite without sending email,
+   * never as a project admin, with MFA required on a new user. `access` becomes the membership's access entries (one to
+   * twenty, each naming an AccessPolicy of the project), so a new member never falls back to Medplum's legacy full
+   * access. Refused (forbidden) in a super-admin project, and refused (precondition failed) unless the project's
+   * `mfaRequired` setting is on, because an existing user's own flag is not changed by an invite. An existing membership
+   * of that user in the project, active or not, is returned as it is (`created` false) and not changed; a concurrent
+   * invite of the same person returns the winner's membership.
+   */
+  invite(
+    person: { firstName: string; lastName: string; email: string },
+    access: readonly ProjectMembershipAccess[]
+  ): Promise<{ membershipId: string; profile: string; created: boolean }>;
 }
 
 /** A project setting as provisioning sets it: a name and one string or boolean value. */
@@ -546,56 +575,145 @@ async function setProjectSettings(
   );
 }
 
+/**
+ * @param person - The caller's person fields.
+ * @returns The lower-cased email, when every field is valid; otherwise undefined.
+ */
+function validPerson(person: { firstName: string; lastName: string; email: string } | undefined): string | undefined {
+  const email = typeof person?.email === 'string' ? person.email.toLowerCase() : '';
+  const name = (v: unknown): boolean => typeof v === 'string' && v.trim().length > 0 && v.length <= 100;
+  return EMAIL.test(email) && name(person?.firstName) && name(person?.lastName) ? email : undefined;
+}
+
+/**
+ * The user's membership in the project for `email`, or a new Practitioner one made by Medplum's invite (no email
+ * sent). A concurrent invite of the same person that wins (Medplum refuses a second membership with a conflict) is
+ * returned as a repeat would be (Codex review of 1b52a40).
+ * @param project - The project.
+ * @param email - The lower-cased email.
+ * @param request - The rest of the invite.
+ * @returns The membership and whether this call made it.
+ */
+async function findOrInvite(
+  project: WithId<Project>,
+  email: string,
+  request: Omit<Parameters<typeof inviteUser>[0], 'project' | 'email' | 'resourceType' | 'sendEmail'>
+): Promise<{ membership: WithId<ProjectMembership>; created: boolean }> {
+  const systemRepo = getGlobalSystemRepo();
+  const findMembership = (): Promise<WithId<ProjectMembership> | undefined> =>
+    systemRepo.searchOne<ProjectMembership>({
+      resourceType: 'ProjectMembership',
+      filters: [
+        { code: 'user:User.email', operator: medplumCore.Operator.EXACT, value: email },
+        { code: 'project', operator: medplumCore.Operator.EQUALS, value: `Project/${project.id}` },
+      ],
+    });
+  const existing = await findMembership();
+  if (existing) {
+    return { membership: existing, created: false };
+  }
+  try {
+    const { membership } = await inviteUser({
+      ...request,
+      project,
+      resourceType: 'Practitioner',
+      email,
+      sendEmail: false,
+    });
+    return { membership, created: true };
+  } catch (err) {
+    if (err instanceof medplumCore.OperationOutcomeError && medplumCore.isConflict(err.outcome)) {
+      const winner = await findMembership();
+      if (winner) {
+        return { membership: winner, created: false };
+      }
+    }
+    throw err;
+  }
+}
+
 async function inviteAdmin(
   projectId: string,
   person: { firstName: string; lastName: string; email: string }
 ): Promise<{ membershipId: string; created: boolean }> {
   requireSuperAdmin();
   requireProjectId(projectId);
-  const email = typeof person?.email === 'string' ? person.email.toLowerCase() : '';
-  const name = (v: unknown): boolean => typeof v === 'string' && v.trim().length > 0 && v.length <= 100;
-  if (!EMAIL.test(email) || !name(person.firstName) || !name(person.lastName)) {
+  const email = validPerson(person);
+  if (!email) {
     throw new medplumCore.OperationOutcomeError(medplumCore.badRequest('Invalid admin'));
   }
-  const systemRepo = getGlobalSystemRepo();
-  const project = await systemRepo.readResource<Project>('Project', projectId);
+  const project = await getGlobalSystemRepo().readResource<Project>('Project', projectId);
   if (project.superAdmin) {
     throw new medplumCore.OperationOutcomeError(medplumCore.forbidden);
   }
-  const findMembership = (): Promise<WithId<ProjectMembership> | undefined> =>
-    systemRepo.searchOne<ProjectMembership>({
-      resourceType: 'ProjectMembership',
-      filters: [
-        { code: 'user:User.email', operator: medplumCore.Operator.EXACT, value: email },
-        { code: 'project', operator: medplumCore.Operator.EQUALS, value: `Project/${projectId}` },
-      ],
-    });
-  const existing = await findMembership();
-  if (existing) {
-    return { membershipId: existing.id, created: false };
+  const { membership, created } = await findOrInvite(project, email, {
+    firstName: person.firstName,
+    lastName: person.lastName,
+    admin: true,
+  });
+  return { membershipId: membership.id, created };
+}
+
+const POLICY_REFERENCE = /^AccessPolicy\/[A-Za-z0-9-]{1,64}$/;
+const PARAMETER_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const MAX_ACCESS_ENTRIES = 20;
+const MAX_ACCESS_PARAMETERS = 50;
+
+/**
+ * @param access - The caller's access entries.
+ * @returns Copies holding only a policy reference and named parameters, or undefined when any entry is malformed.
+ */
+function validAccess(access: readonly ProjectMembershipAccess[] | undefined): ProjectMembershipAccess[] | undefined {
+  if (!Array.isArray(access) || access.length === 0 || access.length > MAX_ACCESS_ENTRIES) {
+    return undefined;
   }
-  try {
-    const { membership } = await inviteUser({
-      project,
-      resourceType: 'Practitioner',
-      firstName: person.firstName,
-      lastName: person.lastName,
-      email,
-      sendEmail: false,
-      admin: true,
-    });
-    return { membershipId: membership.id, created: true };
-  } catch (err) {
-    // A concurrent invite of the same person won (Medplum refuses a second membership with a conflict): return the
-    // membership it made, as a repeat would (Codex review of 1b52a40).
-    if (err instanceof medplumCore.OperationOutcomeError && medplumCore.isConflict(err.outcome)) {
-      const winner = await findMembership();
-      if (winner) {
-        return { membershipId: winner.id, created: false };
-      }
+  const out: ProjectMembershipAccess[] = [];
+  for (const entry of access) {
+    const reference = entry?.policy?.reference;
+    const parameters = entry?.parameter ?? [];
+    if (
+      typeof reference !== 'string' ||
+      !POLICY_REFERENCE.test(reference) ||
+      !Array.isArray(parameters) ||
+      parameters.length > MAX_ACCESS_PARAMETERS ||
+      !parameters.every((p) => typeof p?.name === 'string' && PARAMETER_NAME.test(p.name))
+    ) {
+      return undefined;
     }
-    throw err;
+    out.push({
+      policy: { reference },
+      ...(parameters.length > 0 ? { parameter: parameters.map((p) => ({ ...p })) } : {}),
+    });
   }
+  return out;
+}
+
+async function inviteMember(
+  person: { firstName: string; lastName: string; email: string },
+  access: readonly ProjectMembershipAccess[]
+): Promise<{ membershipId: string; profile: string; created: boolean }> {
+  const ctx = getAuthenticatedContext();
+  if (ctx.project.superAdmin) {
+    throw new medplumCore.OperationOutcomeError(medplumCore.forbidden);
+  }
+  const email = validPerson(person);
+  const entries = validAccess(access);
+  if (!email || !entries) {
+    throw new medplumCore.OperationOutcomeError(medplumCore.badRequest('Invalid member'));
+  }
+  // Read fresh: the request's copy of the project may predate a settings change.
+  const project = await getGlobalSystemRepo().readResource<Project>('Project', ctx.project.id);
+  if (!project.setting?.some((s) => s.name === 'mfaRequired' && s.valueBoolean === true)) {
+    throw new medplumCore.OperationOutcomeError(medplumCore.preconditionFailed);
+  }
+  const { membership, created } = await findOrInvite(project, email, {
+    firstName: person.firstName,
+    lastName: person.lastName,
+    admin: false,
+    mfaRequired: true,
+    membership: { access: entries, admin: false },
+  });
+  return { membershipId: membership.id, profile: membership.profile?.reference ?? '', created };
 }
 
 const platform: StrideForwardPlatform = {
@@ -604,6 +722,8 @@ const platform: StrideForwardPlatform = {
   setProjectSettings,
   inviteAdmin,
 };
+
+const members: StrideForwardMembers = { invite: inviteMember };
 
 async function projectSystemRepo(projectId: string): Promise<Repository> {
   const project = await getGlobalSystemRepo().readResource<Project>('Project', projectId);
@@ -645,6 +765,7 @@ export async function registerStrideForwardModules(apiRouter: Router): Promise<v
       patientCompartmentTypes,
       userEnterprises,
       platform,
+      members,
     });
     router.use(moduleErrorBoundary(name));
     apiRouter.use(`/sf/${name}/`, router);
