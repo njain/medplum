@@ -1,14 +1,16 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import * as medplumCore from '@medplum/core';
-import type { Project, ProjectMembership, ResourceType } from '@medplum/fhirtypes';
+import type { Identifier, Project, ProjectMembership, ProjectSetting, ResourceType } from '@medplum/fhirtypes';
 import { Queue, UnrecoverableError, Worker } from 'bullmq';
 import type { NextFunction, Request, Response, Router } from 'express';
 import { Router as createRouter } from 'express';
+import { inviteUser } from './admin/invite';
 import { getConfig } from './config/loader';
 import type { MedplumBullmqConfig } from './config/types';
 import { getAuthenticatedContext } from './context';
 import { DatabaseMode, getDatabasePool } from './database';
+import { createProject } from './fhir/operations/projectinit';
 import { setResourceAccounts } from './fhir/operations/set-accounts';
 import { sendOutcome } from './fhir/outcomes';
 import { getPatientCompartments } from './fhir/patient';
@@ -134,6 +136,53 @@ export interface StrideForwardHost {
    * are left out; a login without a User (a client application, a bot) gets an empty list. Call from a route.
    */
   readonly userEnterprises: () => Promise<StrideForwardUserEnterprise[]>;
+  /**
+   * Platform calls for the provisioning module (track B brief §3.2; fork patch 2). Every call except `isSuperAdmin`
+   * refuses (forbidden) unless the request's login is in a super-admin project, so a practice's token can never create
+   * or change a project through a module. Each call is safe to repeat: a resumed provisioning run finds what an earlier
+   * run made. Call from a route.
+   */
+  readonly platform: StrideForwardPlatform;
+}
+
+/** A project setting as provisioning sets it: a name and one string or boolean value. */
+export interface StrideForwardSetting {
+  readonly name: string;
+  readonly valueString?: string;
+  readonly valueBoolean?: boolean;
+}
+
+export interface StrideForwardPlatform {
+  /** True when the request's login is in a super-admin project (the platform credential). */
+  isSuperAdmin(): boolean;
+  /**
+   * The project carrying `identifier`, or a new one made by Medplum's own `createProject` (default access policies and
+   * client) and then given the identifier. Serialized per identifier across nodes (an advisory lock), so concurrent
+   * calls make one project. A crash between Medplum's create and the identifier write leaves an empty project with no
+   * identifier and no members; the next call makes another (orphans are listed by the provisioning reconcile).
+   */
+  findOrCreateProject(
+    name: string,
+    identifier: { system: string; value: string }
+  ): Promise<{ projectId: string; created: boolean }>;
+  /**
+   * Sets settings on a project by name. `keepExisting` leaves a setting that already has a value (a practice's mode is
+   * never reset by a resumed run); otherwise the value is replaced. `checkReferencesOnWrite`, when given, is set.
+   * Written with If-Match, so a concurrent change is refused rather than lost.
+   */
+  setProjectSettings(
+    projectId: string,
+    settings: readonly StrideForwardSetting[],
+    options?: { keepExisting?: boolean; checkReferencesOnWrite?: boolean }
+  ): Promise<void>;
+  /**
+   * The project's admin for `email`: an existing membership of that user in the project is returned as it is; otherwise
+   * Medplum's own invite makes a Practitioner admin, without sending any email (pre-live practices contact no one).
+   */
+  inviteAdmin(
+    projectId: string,
+    person: { firstName: string; lastName: string; email: string }
+  ): Promise<{ membershipId: string; created: boolean }>;
 }
 
 /** One of the signed-in user's memberships: only what the switcher needs from another project. */
@@ -321,21 +370,26 @@ async function userEnterprises(): Promise<StrideForwardUserEnterprise[]> {
   if (memberships.length > MAX_USER_MEMBERSHIPS) {
     throw new medplumCore.OperationOutcomeError(medplumCore.badRequest('Too many memberships'));
   }
+  const eligible = memberships.filter((m) => m.active !== false && m.project?.reference?.startsWith('Project/'));
+  // One round trip for all projects (Codex review of 0f0d277).
+  const projects = await systemRepo.readReferences<Project>(
+    eligible.map((m) => ({ reference: m.project?.reference as string }))
+  );
   const result: StrideForwardUserEnterprise[] = [];
-  for (const m of memberships) {
-    const projectRef = m.project?.reference;
-    if (m.active === false || !projectRef?.startsWith('Project/')) {
-      continue;
-    }
-    // A membership left behind by a deleted project names nothing the user can switch to.
-    const project = await systemRepo.readReference<Project>({ reference: projectRef }).catch((err: unknown) => {
-      if (err instanceof medplumCore.OperationOutcomeError && medplumCore.isNotFound(err.outcome)) {
-        return undefined;
+  eligible.forEach((m, i) => {
+    const project = projects[i];
+    if (project instanceof Error) {
+      // A membership left behind by a deleted project names nothing the user can switch to; any other failure is real.
+      if (
+        project instanceof medplumCore.OperationOutcomeError &&
+        (medplumCore.isNotFound(project.outcome) || medplumCore.isGone(project.outcome))
+      ) {
+        return;
       }
-      throw err;
-    });
+      throw project;
+    }
     if (!project || project.superAdmin) {
-      continue;
+      return;
     }
     result.push({
       projectId: project.id,
@@ -343,9 +397,168 @@ async function userEnterprises(): Promise<StrideForwardUserEnterprise[]> {
       membershipId: m.id,
       profileType: m.profile?.reference?.split('/')[0] ?? '',
     });
-  }
+  });
   return result;
 }
+
+const SETTING_NAME = /^[A-Za-z][A-Za-z0-9-]{0,63}$/;
+const IDENTIFIER_SYSTEM = /^https:\/\/[A-Za-z0-9.-]+(\/[A-Za-z0-9._-]+)+$/;
+const IDENTIFIER_VALUE = /^[A-Za-z0-9._:-]{1,128}$/;
+const EMAIL = /^[^\s@]{1,64}@[A-Za-z0-9.-]{1,190}$/;
+
+function requireSuperAdmin(): void {
+  if (!platformIsSuperAdmin()) {
+    throw new medplumCore.OperationOutcomeError(medplumCore.forbidden);
+  }
+}
+
+function platformIsSuperAdmin(): boolean {
+  return getAuthenticatedContext().project.superAdmin === true;
+}
+
+function requireProjectId(projectId: string): void {
+  if (typeof projectId !== 'string' || !ENTERPRISE_ID.test(projectId)) {
+    throw new medplumCore.OperationOutcomeError(medplumCore.badRequest('Invalid project id'));
+  }
+}
+
+async function findOrCreateProject(
+  name: string,
+  identifier: { system: string; value: string }
+): Promise<{ projectId: string; created: boolean }> {
+  requireSuperAdmin();
+  if (typeof name !== 'string' || name.trim().length === 0 || name.length > 200) {
+    throw new medplumCore.OperationOutcomeError(medplumCore.badRequest('Invalid project name'));
+  }
+  if (!IDENTIFIER_SYSTEM.test(identifier?.system ?? '') || !IDENTIFIER_VALUE.test(identifier?.value ?? '')) {
+    throw new medplumCore.OperationOutcomeError(medplumCore.badRequest('Invalid project identifier'));
+  }
+  const token = `${identifier.system}|${identifier.value}`;
+  const systemRepo = getGlobalSystemRepo();
+  const find = (): Promise<WithIdProject | undefined> =>
+    systemRepo.searchOne<Project>({
+      resourceType: 'Project',
+      filters: [{ code: 'identifier', operator: medplumCore.Operator.EQUALS, value: token }],
+    });
+  // The lock lives on its own connection for the whole find-create-tag sequence; Medplum's create uses another.
+  const lock = await getDatabasePool(DatabaseMode.WRITER).connect();
+  try {
+    await lock.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', [`sf-platform-project:${token}`]);
+    try {
+      const existing = await find();
+      if (existing) {
+        return { projectId: existing.id, created: false };
+      }
+      const { project } = await createProject(name);
+      const tagged: Identifier[] = [
+        ...(project.identifier ?? []),
+        { system: identifier.system, value: identifier.value },
+      ];
+      await systemRepo.updateResource<Project>({ ...project, identifier: tagged });
+      return { projectId: project.id, created: true };
+    } finally {
+      await lock.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [`sf-platform-project:${token}`]);
+    }
+  } finally {
+    lock.release();
+  }
+}
+
+type WithIdProject = Project & { id: string };
+
+async function setProjectSettings(
+  projectId: string,
+  settings: readonly StrideForwardSetting[],
+  options: { keepExisting?: boolean; checkReferencesOnWrite?: boolean } = {}
+): Promise<void> {
+  requireSuperAdmin();
+  requireProjectId(projectId);
+  for (const s of settings) {
+    const values = [s.valueString, s.valueBoolean].filter((v) => v !== undefined);
+    if (!SETTING_NAME.test(s.name) || values.length !== 1) {
+      throw new medplumCore.OperationOutcomeError(medplumCore.badRequest('Invalid project setting'));
+    }
+  }
+  const systemRepo = getGlobalSystemRepo();
+  const project = await systemRepo.readResource<Project>('Project', projectId);
+  if (project.superAdmin) {
+    throw new medplumCore.OperationOutcomeError(medplumCore.forbidden);
+  }
+  const next: ProjectSetting[] = [...(project.setting ?? [])];
+  for (const s of settings) {
+    const i = next.findIndex((x) => x.name === s.name);
+    const value: ProjectSetting =
+      s.valueString !== undefined
+        ? { name: s.name, valueString: s.valueString }
+        : { name: s.name, valueBoolean: s.valueBoolean };
+    if (i === -1) {
+      next.push(value);
+    } else if (!options.keepExisting) {
+      next[i] = value;
+    }
+  }
+  const changed =
+    JSON.stringify(next) !== JSON.stringify(project.setting ?? []) ||
+    (options.checkReferencesOnWrite !== undefined && options.checkReferencesOnWrite !== project.checkReferencesOnWrite);
+  if (!changed) {
+    return;
+  }
+  await systemRepo.updateResource<Project>(
+    {
+      ...project,
+      setting: next,
+      ...(options.checkReferencesOnWrite !== undefined
+        ? { checkReferencesOnWrite: options.checkReferencesOnWrite }
+        : {}),
+    },
+    { ifMatch: project.meta?.versionId }
+  );
+}
+
+async function inviteAdmin(
+  projectId: string,
+  person: { firstName: string; lastName: string; email: string }
+): Promise<{ membershipId: string; created: boolean }> {
+  requireSuperAdmin();
+  requireProjectId(projectId);
+  const email = typeof person?.email === 'string' ? person.email.toLowerCase() : '';
+  const name = (v: unknown): boolean => typeof v === 'string' && v.trim().length > 0 && v.length <= 100;
+  if (!EMAIL.test(email) || !name(person.firstName) || !name(person.lastName)) {
+    throw new medplumCore.OperationOutcomeError(medplumCore.badRequest('Invalid admin'));
+  }
+  const systemRepo = getGlobalSystemRepo();
+  const project = await systemRepo.readResource<Project>('Project', projectId);
+  if (project.superAdmin) {
+    throw new medplumCore.OperationOutcomeError(medplumCore.forbidden);
+  }
+  const existing = await systemRepo.searchOne<ProjectMembership>({
+    resourceType: 'ProjectMembership',
+    filters: [
+      { code: 'user:User.email', operator: medplumCore.Operator.EXACT, value: email },
+      { code: 'project', operator: medplumCore.Operator.EQUALS, value: `Project/${projectId}` },
+    ],
+  });
+  if (existing) {
+    return { membershipId: existing.id, created: false };
+  }
+  const { membership } = await inviteUser({
+    project: project,
+    resourceType: 'Practitioner',
+    firstName: person.firstName,
+    lastName: person.lastName,
+    email,
+    sendEmail: false,
+    admin: true,
+  });
+  return { membershipId: membership.id, created: true };
+}
+
+const platform: StrideForwardPlatform = {
+  isSuperAdmin: platformIsSuperAdmin,
+  findOrCreateProject,
+  setProjectSettings,
+  inviteAdmin,
+};
 
 async function projectSystemRepo(projectId: string): Promise<Repository> {
   const project = await getGlobalSystemRepo().readResource<Project>('Project', projectId);
@@ -386,6 +599,7 @@ export async function registerStrideForwardModules(apiRouter: Router): Promise<v
       setAccounts,
       patientCompartmentTypes,
       userEnterprises,
+      platform,
     });
     router.use(moduleErrorBoundary(name));
     apiRouter.use(`/sf/${name}/`, router);

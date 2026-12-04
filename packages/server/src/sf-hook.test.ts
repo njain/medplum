@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
 import type { WithId } from '@medplum/core';
-import { createReference, isNotFound, OperationOutcomeError, Operator } from '@medplum/core';
+import { createReference, isNotFound, OperationOutcomeError, Operator, serverError } from '@medplum/core';
 import type { Observation, Patient, Project, ProjectMembership } from '@medplum/fhirtypes';
 import type * as BullMQ from 'bullmq';
 import { Worker } from 'bullmq';
@@ -14,8 +14,7 @@ import type { Mock } from 'vitest';
 import { initAppServices, shutdownApp } from './app';
 import { loadTestConfig } from './config/loader';
 import { runInAuthenticatedContext } from './context';
-import type { Repository } from './fhir/repo';
-import { getGlobalSystemRepo } from './fhir/repo';
+import { getGlobalSystemRepo, Repository } from './fhir/repo';
 import { repoAccess } from './fhir/repository/access-tracker';
 import type { StrideForwardHost, StrideForwardUserEnterprise } from './sf-hook';
 import { installScheduler, registerStrideForwardModules } from './sf-hook';
@@ -219,6 +218,201 @@ describe('StrideForward hook', () => {
       expect(onBehalf.map((e) => e.projectId).sort()).toStrictEqual([home.project.id, second.id].sort());
       // A client application's own membership has no User: nothing.
       expect(await listFor(home.membership)).toStrictEqual([]);
+    });
+
+    // Codex review of 0f0d277: the bound, a deleted project, and a failed read are each tested.
+    const asUser = async (
+      home: Awaited<ReturnType<typeof createTestProject<{ withClient: true; withAccessToken: true }>>>,
+      membership: WithId<ProjectMembership>
+    ): Promise<StrideForwardUserEnterprise[]> =>
+      runInAuthenticatedContext(
+        { project: home.project, login: home.login, membership, userConfig: { resourceType: 'UserConfiguration' } },
+        undefined,
+        undefined,
+        undefined,
+        () => host.userEnterprises()
+      );
+    const addMemberships = async (
+      user: { user: WithId<{ resourceType: 'User' }> },
+      project: WithId<Project>,
+      n: number
+    ): Promise<void> => {
+      const systemRepo = getGlobalSystemRepo();
+      for (let i = 0; i < n; i++) {
+        await systemRepo.createResource<ProjectMembership>({
+          resourceType: 'ProjectMembership',
+          meta: { project: project.id },
+          project: createReference(project),
+          user: { reference: `User/${user.user.id}` },
+          profile: { reference: 'Practitioner/' + randomUUID() },
+        });
+      }
+    };
+
+    test('exactly 100 memberships are listed; 101 are refused', async () => {
+      const home = await createTestProject({ withClient: true, withAccessToken: true });
+      const user = await addTestUser(home.project);
+      const second = (await createTestProject()).project;
+      await addMemberships(user, second, 99);
+      expect(await asUser(home, user.membership)).toHaveLength(100);
+      await addMemberships(user, second, 1);
+      await expect(asUser(home, user.membership)).rejects.toThrow(OperationOutcomeError);
+      await expect(asUser(home, user.membership)).rejects.toThrow('Too many memberships');
+    });
+
+    test('a membership of a deleted project is left out', async () => {
+      const home = await createTestProject({ withClient: true, withAccessToken: true });
+      const user = await addTestUser(home.project);
+      const gone = (await createTestProject()).project;
+      await addMemberships(user, gone, 1);
+      // Medplum deletes the Project, then its after-delete jobs read the project and fail (Gone); the delete stands.
+      await getGlobalSystemRepo()
+        .deleteResource('Project', gone.id)
+        .catch(() => undefined);
+      await expect(getGlobalSystemRepo().readResource('Project', gone.id)).rejects.toThrow('Gone');
+      expect((await asUser(home, user.membership)).map((e) => e.projectId)).toStrictEqual([home.project.id]);
+    });
+
+    test('any other failure reading a project fails the call', async () => {
+      const home = await createTestProject({ withClient: true, withAccessToken: true });
+      const user = await addTestUser(home.project);
+      const spy = vi
+        .spyOn(Repository.prototype, 'readReferences')
+        .mockResolvedValueOnce([new OperationOutcomeError(serverError(new Error('disk')))]);
+      try {
+        await expect(asUser(home, user.membership)).rejects.toThrow(OperationOutcomeError);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
+  describe('platform (provisioning calls; super admin only)', () => {
+    const run = async <T>(
+      p: Awaited<ReturnType<typeof createTestProject<{ withClient: true; withAccessToken: true }>>>,
+      fn: () => Promise<T>
+    ): Promise<T> =>
+      runInAuthenticatedContext(
+        {
+          project: p.project,
+          login: p.login,
+          membership: p.membership,
+          userConfig: { resourceType: 'UserConfiguration' },
+        },
+        undefined,
+        undefined,
+        undefined,
+        fn
+      ) as Promise<T>;
+    const sysId = { system: 'https://fhir.strideforward.health/sid/provisioning-request', value: '' };
+    let superAdmin: Awaited<ReturnType<typeof createTestProject<{ withClient: true; withAccessToken: true }>>>;
+    let practice: Awaited<ReturnType<typeof createTestProject<{ withClient: true; withAccessToken: true }>>>;
+
+    beforeAll(async () => {
+      superAdmin = await createTestProject({ withClient: true, withAccessToken: true, superAdmin: true });
+      practice = await createTestProject({ withClient: true, withAccessToken: true });
+    });
+
+    test('a practice`s token is refused every platform call', async () => {
+      expect(await run(practice, async () => host.platform.isSuperAdmin())).toBe(false);
+      expect(await run(superAdmin, async () => host.platform.isSuperAdmin())).toBe(true);
+      const id = { ...sysId, value: randomUUID() };
+      const calls: (() => Promise<unknown>)[] = [
+        () => host.platform.findOrCreateProject('Nope', id),
+        () => host.platform.setProjectSettings(practice.project.id, [{ name: 'sf-tenant-mode', valueString: 'live' }]),
+        () =>
+          host.platform.inviteAdmin(practice.project.id, { firstName: 'A', lastName: 'B', email: 'a@example.invalid' }),
+      ];
+      for (const call of calls) {
+        await expect(run(practice, call)).rejects.toThrow('Forbidden');
+      }
+      const made = await getGlobalSystemRepo().searchResources<Project>({
+        resourceType: 'Project',
+        filters: [{ code: 'identifier', operator: Operator.EQUALS, value: `${id.system}|${id.value}` }],
+      });
+      expect(made).toStrictEqual([]);
+    });
+
+    test('findOrCreateProject makes one project per identifier, also when called concurrently', async () => {
+      const id = { ...sysId, value: randomUUID() };
+      const [a, b] = await Promise.all([
+        run(superAdmin, () => host.platform.findOrCreateProject('Synthetic practice', id)),
+        run(superAdmin, () => host.platform.findOrCreateProject('Synthetic practice', id)),
+      ]);
+      expect(a.projectId).toBe(b.projectId);
+      expect([a.created, b.created].sort()).toStrictEqual([false, true]);
+      const again = await run(superAdmin, () => host.platform.findOrCreateProject('Synthetic practice', id));
+      expect(again).toStrictEqual({ projectId: a.projectId, created: false });
+      const project = await getGlobalSystemRepo().readResource<Project>('Project', a.projectId);
+      expect(project.name).toBe('Synthetic practice');
+      expect(project.identifier).toStrictEqual([id]);
+      // Medplum's own create: default access policies and a client.
+      expect(project.defaultAccessPolicies?.length).toBeGreaterThan(0);
+      await expect(
+        run(superAdmin, () => host.platform.findOrCreateProject('x', { system: 'http://insecure', value: 'v' }))
+      ).rejects.toThrow('Invalid project identifier');
+    });
+
+    test('setProjectSettings keeps an existing value when asked, replaces it otherwise, and refuses bad settings', async () => {
+      const { projectId } = await run(superAdmin, () =>
+        host.platform.findOrCreateProject('Settings practice', { ...sysId, value: randomUUID() })
+      );
+      const read = (): Promise<Project> => getGlobalSystemRepo().readResource<Project>('Project', projectId);
+      await run(superAdmin, () =>
+        host.platform.setProjectSettings(projectId, [{ name: 'sf-tenant-mode', valueString: 'pre-live' }], {
+          checkReferencesOnWrite: true,
+        })
+      );
+      await run(superAdmin, () =>
+        host.platform.setProjectSettings(
+          projectId,
+          [
+            { name: 'sf-tenant-mode', valueString: 'live' },
+            { name: 'sf-synthetic', valueBoolean: true },
+          ],
+          { keepExisting: true }
+        )
+      );
+      let project = await read();
+      expect(project.setting).toStrictEqual([
+        { name: 'sf-tenant-mode', valueString: 'pre-live' },
+        { name: 'sf-synthetic', valueBoolean: true },
+      ]);
+      expect(project.checkReferencesOnWrite).toBe(true);
+      await run(superAdmin, () =>
+        host.platform.setProjectSettings(projectId, [{ name: 'sf-tenant-mode', valueString: 'test-dataset' }])
+      );
+      project = await read();
+      expect(project.setting?.[0]).toStrictEqual({ name: 'sf-tenant-mode', valueString: 'test-dataset' });
+      await expect(
+        run(superAdmin, () => host.platform.setProjectSettings(projectId, [{ name: 'bad name', valueString: 'x' }]))
+      ).rejects.toThrow('Invalid project setting');
+      await expect(
+        run(superAdmin, () =>
+          host.platform.setProjectSettings(superAdmin.project.id, [{ name: 'a', valueBoolean: true }])
+        )
+      ).rejects.toThrow('Forbidden');
+    });
+
+    test('inviteAdmin makes one Practitioner admin and returns it again on a repeat', async () => {
+      const { projectId } = await run(superAdmin, () =>
+        host.platform.findOrCreateProject('Admin practice', { ...sysId, value: randomUUID() })
+      );
+      const person = { firstName: 'Synthetic', lastName: 'Admin', email: `admin-${randomUUID()}@Example.invalid` };
+      const first = await run(superAdmin, () => host.platform.inviteAdmin(projectId, person));
+      const second = await run(superAdmin, () => host.platform.inviteAdmin(projectId, person));
+      expect(first.created).toBe(true);
+      expect(second).toStrictEqual({ membershipId: first.membershipId, created: false });
+      const membership = await getGlobalSystemRepo().readResource<ProjectMembership>(
+        'ProjectMembership',
+        first.membershipId
+      );
+      expect(membership.admin).toBe(true);
+      expect(membership.project?.reference).toBe(`Project/${projectId}`);
+      expect(membership.profile?.reference).toMatch(/^Practitioner\//);
+      await expect(
+        run(superAdmin, () => host.platform.inviteAdmin(projectId, { ...person, email: 'not-an-email' }))
+      ).rejects.toThrow('Invalid admin');
     });
   });
 
